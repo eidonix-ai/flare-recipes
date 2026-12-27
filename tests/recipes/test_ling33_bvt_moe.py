@@ -30,17 +30,32 @@ from hyperflare_recipes.recipes.ling33.recipe import (
 def _write_fake_bvt_ling33(
     tmp_path: Path, *, tp_degree: int = 4, shard_bytes: int = 4096
 ) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "config.json").write_text(
         json.dumps({"quantization_config": {"quant_method": "bvt"}}),
         encoding="utf-8",
     )
+    km = {
+        k: k
+        for k in (
+            "w1_codes",
+            "w1_expert_offsets",
+            "w1_expert_rates",
+            "w1_row_scales",
+            "w2_codes",
+            "w2_expert_offsets",
+            "w2_expert_rates",
+            "w2_row_scales",
+        )
+    }
     shards = []
     for layer in range(4, 72):
         for rank in range(tp_degree):
             fname = f"bvt_layer_{layer:02d}_r{rank}.safetensors"
-            if rank == 0:
-                (tmp_path / fname).write_bytes(b"\x00" * shard_bytes)
-            shards.append({"layer": layer, "rank": rank, "file": fname})
+            (tmp_path / fname).write_bytes(b"\x00" * shard_bytes)
+            shards.append(
+                {"layer": layer, "rank": rank, "file": fname, "key_mapping": km}
+            )
     (tmp_path / "bvt_manifest.json").write_text(
         json.dumps(
             {
@@ -94,7 +109,9 @@ def test_mask_ep_routes_tensor_offset_matches_int_offset():
     assert torch.equal(idx_int, idx_ten)
     assert torch.equal(w_int, w_ten)
     assert idx_ten.tolist() == [[-1, -1, 0, 127, -1, -1]]
-    assert w_ten.tolist() == [[0.0, 0.0, 0.3, 0.2, 0.0, 0.0]]
+    assert torch.allclose(
+        w_ten, torch.tensor([[0.0, 0.0, 0.3, 0.2, 0.0, 0.0]], dtype=torch.float32)
+    )
 
 
 def test_register_bvt33_runtime_uses_rank_invariant_layer_key():
@@ -114,13 +131,15 @@ def test_prepared_ling_dense_mlp_always_materializes_valid_mask_for_rank_parity(
         down_proj=torch.ones((hidden, half), dtype=torch.bfloat16) * 0.01,
         valid_intermediate=half,
     )
-    mlp_full = PreparedLingDenseMLP(weights, device=torch.device("cpu"))
+    src = torch.zeros((2, hidden), dtype=torch.bfloat16)
+    sess = SimpleNamespace(prepare=lambda *a, **kw: None)
+    mlp_full = PreparedLingDenseMLP(weights, src, session=sess, name="mlp_full")
     assert mlp_full._valid_mask is not None
     assert mlp_full._valid_mask.shape == (half,)
     assert bool(mlp_full._valid_mask.all())
 
     mlp_partial = PreparedLingDenseMLP(
-        weights, device=torch.device("cpu"), valid_intermediate=half - 2
+        weights, src, session=sess, name="mlp_partial", valid_intermediate=half - 2
     )
     assert mlp_partial._valid_mask is not None
     assert mlp_partial._valid_mask.tolist() == [True] * (half - 2) + [False, False]
