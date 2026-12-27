@@ -290,6 +290,8 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
+    fp8=None,
+    use_memop_sync: bool = False,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
     from b12x.comm.pcie import DmaAllReduce
@@ -298,11 +300,20 @@ def create_dma_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
+    import inspect
+
+    sig = inspect.signature(DmaAllReduce.__init__).parameters
+    kwargs = {}
+    if fp8 is not None and "fp8" in sig:
+        kwargs["fp8"] = fp8
+    if use_memop_sync and "use_memop_sync" in sig:
+        kwargs["use_memop_sync"] = True
     return DmaAllReduce(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
+        **kwargs,
     )
 
 
