@@ -1,3 +1,25 @@
+## Eidonix BVT v3.3 PAIR8K Fork (`eidonix-ai/flare-recipes`)
+
+This fork tracks `local-inference-lab/hyperflare-blackwell-recipes@main` and adds standalone Hugging Face **BVT v3.3 PAIR8K (`bvt_pair_e4m3_v1`)** auto-loader support (paired with [`eidonix-ai/flashinfer@bvt33-pair8k`](https://github.com/eidonix-ai/flashinfer/tree/bvt33-pair8k)) so published BVT safetensors checkpoints can be exported immediately with stock released **`flare >= 0.7.11`**:
+
+- **`ling33`** (`inclusionAI/Ling-3.3-flash`, `EP=4 / TP=4 / DCP=4`): `eidonix/Ling-3.3-flash-BVT-PAIR8K-3.55bpw-EP4`
+- **`mistral5`** (`NemoChonk-Flash-422B`, `TP=2 / DCP=2`, ungated `clamped_relu2`): `eidonix/NemoChonk-Flash-422B-BVT-PAIR8K-2.75bpw-TP2`
+- **`glm54`** (`GLM-5.4`, `TP=4 / DCP=4`, `MTP-5`): `eidonix/GLM-5.4-BVT-PAIR8K-3.30bpw`
+
+```bash
+git clone https://github.com/eidonix-ai/flare-recipes.git
+cd flare-recipes && uv sync
+
+# Examples (auto-detects bvt_manifest.json with zero env-var flags):
+uv run ignition export --model eidonix/Ling-3.3-flash-BVT-PAIR8K-3.55bpw-EP4 --recipe ling33 --gpus 0-3 --dcp-size 4 --verify-weights
+uv run ignition export --model eidonix/NemoChonk-Flash-422B-BVT-PAIR8K-2.75bpw-TP2 --recipe mistral5 --gpus 0-1 --dcp-size 2 --gdp-quantization mxfp8 --lm-head-quantization bf12 --verify-weights
+uv run ignition export --model eidonix/GLM-5.4-BVT-PAIR8K-3.30bpw --recipe glm54 --gpus 0-3 --dcp --verify-weights
+```
+
+All changes live in clean, isolated commits intended for upstream submission to `local-inference-lab/hyperflare-blackwell-recipes` and `local-inference-lab/flashinfer`.
+
+---
+
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
 # Hyperflare Recipes
