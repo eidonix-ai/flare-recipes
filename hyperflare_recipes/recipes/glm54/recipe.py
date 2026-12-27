@@ -476,6 +476,58 @@ class Glm54Parameters(RecipeParameters):
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        snap = getattr(context, "snapshot", None)
+        if snap is not None and context.world_size is not None and context.world_size >= 1:
+            from hyperflare_recipes.components.bvt_moe import (
+                detect_bvt_checkpoint,
+                estimate_bvt_rank_bytes,
+            )
+
+            bvt_src = detect_bvt_checkpoint(snap)
+            if bvt_src is not None:
+                ws = context.world_size
+                speculating = self.speculation is not None
+                draft_active = speculating and self.speculation.draft_tokens > 0
+                online_mxfp8 = self.online_mxfp8.enabled
+                exp_bytes_per_rank = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                dense_per_rank = 0
+                if not self.host_embedding:
+                    dense_per_rank += _EMBED_BYTES
+                dense_per_rank += _TARGET_REPLICATED_FIXED_BYTES
+                dense_per_rank += (
+                    _mxfp8_bytes(_TARGET_REPLICATED_MXFP8_BF16_BYTES)
+                    if online_mxfp8
+                    else _TARGET_REPLICATED_MXFP8_BF16_BYTES
+                )
+                sharded_bf16 = _TARGET_SHARDED_MXFP8_BF16_BYTES // ws
+                dense_per_rank += _mxfp8_bytes(sharded_bf16) if online_mxfp8 else sharded_bf16
+                dense_per_rank += (
+                    _NUM_LAYERS
+                    * _NUM_ATTENTION_HEADS
+                    * (_QK_NOPE_HEAD_DIM + _V_HEAD_DIM)
+                    * _KV_LORA_RANK
+                    * 2
+                ) // ws
+                lm_bf16 = _padded_local_vocab_rows(ws) * _HIDDEN_SIZE * 2
+                dense_per_rank += _mxfp8_bytes(lm_bf16) if online_mxfp8 else lm_bf16
+                if speculating:
+                    draft_proj = self.draft_projection_quantization
+                    draft_head = self.draft_quantization.draft_head_quantization
+                    dense_per_rank += _MTP_REPLICATED_FIXED_BYTES
+                    dense_per_rank += _converted_bf16_bytes(
+                        _MTP_REPLICATED_PROJ_BF16_BYTES, draft_proj
+                    )
+                    dense_per_rank += _converted_bf16_bytes(
+                        _MTP_SHARDED_PROJ_BF16_BYTES // ws, draft_proj
+                    )
+                    dense_per_rank += _MTP_KV_B_BYTES // ws
+                    if draft_active:
+                        if draft_head == "nvfp4":
+                            dense_per_rank += _nvfp4_draft_head_bytes(ws)
+                        elif draft_head == "mxfp8" and not online_mxfp8:
+                            dense_per_rank += _mxfp8_bytes(lm_bf16)
+                return max(1, int(exp_bytes_per_rank + dense_per_rank))
+
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         world_size = context.world_size
         if world_size is None or world_size < 1:
