@@ -75,6 +75,8 @@ _ROUTER_DEVICE_BYTES = _MOE_LAYERS * (
     _NUM_EXPERTS * _HIDDEN_SIZE * 4 + _NUM_EXPERTS * 4
 )
 _ROUTER_PROMOTION_BYTES = _ROUTER_DEVICE_BYTES - _ROUTER_STORED_BYTES
+# Stock Block-FP8 routed experts: 68 * 512 * 3 * 4096 * 1280 * (1 + 4/16384)
+_NATIVE_ROUTED_EXPERT_BYTES = 547_742_023_680
 _REPLICATED_STORED_BYTES = (
     _EMBEDDING_BYTES
     + _MLA_LAYERS * (_INDEXER_LAYER_BYTES + _MLA_QA_KVA_LAYER_BYTES)
@@ -220,13 +222,33 @@ class Ling33Parameters(RecipeParameters):
     def adjust_weights_bytes(
         self, weights_bytes: int, context: ParameterContext
     ) -> int:
-        if context.world_size is None or context.world_size <= 1:
-            return weights_bytes + _ROUTER_PROMOTION_BYTES
-        return (
-            weights_bytes
-            + _REPLICATED_TEXT_BYTES
-            - _REPLICATED_STORED_BYTES // context.world_size
+        world = (
+            1
+            if context.world_size is None or context.world_size <= 1
+            else context.world_size
         )
+        if world <= 1:
+            adj = weights_bytes + _ROUTER_PROMOTION_BYTES
+        else:
+            adj = (
+                weights_bytes
+                + _REPLICATED_TEXT_BYTES
+                - _REPLICATED_STORED_BYTES // world
+            )
+        snap = getattr(context, "snapshot", None)
+        if snap is not None:
+            from hyperflare_recipes.components.bvt_moe import (
+                detect_bvt_checkpoint,
+                estimate_bvt_rank_bytes,
+            )
+
+            bvt_src = detect_bvt_checkpoint(snap)
+            if bvt_src is not None:
+                bvt_rank_bytes = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                adj = max(
+                    0, adj - _NATIVE_ROUTED_EXPERT_BYTES // world + bvt_rank_bytes
+                )
+        return adj
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)

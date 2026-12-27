@@ -120,6 +120,60 @@ class BlockFP8ExpertsWeights:
     total_experts: int | None = None
 
 
+@weight_container(("expert_offset_tensor",))
+@dataclass(frozen=True)
+class BvtPair8kExpertsWeights:
+    """BVT v3.3 PAIR8K routed expert runtime (EP-sharded local experts, full H and I)."""
+
+    prepared: object
+    runtime: object
+    num_experts: int
+    hidden_size: int
+    intermediate_size: int
+    expert_offset: int = 0
+    expert_offset_tensor: torch.Tensor | None = None
+    total_experts: int | None = None
+
+
+_BVT33_RUNTIME_REGISTRY: dict[int, object] = {}
+
+
+def _register_bvt33_runtime(runtime: object) -> int:
+    # Key by layer index so every EP rank process records the identical integer
+    # runtime_id inside AOT-compiled graphs, preventing cross-rank guard divergence.
+    rid = int(getattr(runtime, "layer", id(runtime)))
+    _BVT33_RUNTIME_REGISTRY[rid] = runtime
+    return rid
+
+
+@torch.library.custom_op(
+    "flare::ling33_bvt33_moe",
+    mutates_args=("output", "scratch"),
+)
+def _ling33_bvt33_moe_op(
+    x: torch.Tensor,
+    route_idx: torch.Tensor,
+    route_w: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    runtime_id: int,
+) -> None:
+    rt = _BVT33_RUNTIME_REGISTRY[int(runtime_id)]
+    rt(x, route_w, route_idx, output=output, scratch=scratch)
+
+
+@_ling33_bvt33_moe_op.register_fake
+def _fake_ling33_bvt33_moe_op(
+    x: torch.Tensor,
+    route_idx: torch.Tensor,
+    route_w: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    runtime_id: int,
+) -> None:
+    pass
+
+
 @weight_container(("router_weight", "expert_bias", "experts", "shared_expert"))
 @dataclass(frozen=True)
 class MoELayerWeights:
@@ -127,7 +181,7 @@ class MoELayerWeights:
 
     router_weight: torch.Tensor  # [E_total, H] FP32 (native router_dtype="fp32")
     expert_bias: torch.Tensor | None  # [E_total] FP32
-    experts: BlockFP8ExpertsWeights
+    experts: BlockFP8ExpertsWeights | BvtPair8kExpertsWeights
     shared_expert: DenseMLPWeights | None = None
 
 
@@ -159,14 +213,12 @@ class PreparedLingDenseMLP:
             if valid_intermediate is not None
             else weights.valid_intermediate
         )
-        self.valid_intermediate = (
-            eff_valid if (eff_valid is not None and eff_valid < self.half) else None
-        )
+        self.valid_intermediate = eff_valid
+        # Always materialize _valid_mask whenever eff_valid is supplied so all
+        # TP ranks share identical Dynamo guards regardless of tail padding.
         self._valid_mask: torch.Tensor | None = (
-            persistent_copy(
-                torch.arange(self.half, device=device) < self.valid_intermediate
-            )
-            if self.valid_intermediate is not None
+            persistent_copy(torch.arange(self.half, device=device) < int(eff_valid))
+            if eff_valid is not None
             else None
         )
 
@@ -320,11 +372,14 @@ def _mask_ep_routes(
     topk_idx: torch.Tensor,
     topk_weight: torch.Tensor,
     *,
-    expert_offset: int,
+    expert_offset: int | torch.Tensor,
     num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shift global expert IDs by ``expert_offset`` and mask peer EP IDs to ``-1`` (fusable under Inductor)."""
-    local_idx = topk_idx.to(torch.int32) - int(expert_offset)
+    off = (
+        expert_offset if isinstance(expert_offset, torch.Tensor) else int(expert_offset)
+    )
+    local_idx = topk_idx.to(torch.int32) - off
     in_range = (local_idx >= 0) & (local_idx < int(num_experts))
     route_idx = torch.where(in_range, local_idx, -1).contiguous()
     route_w = torch.where(in_range, topk_weight.float(), 0.0).contiguous()
@@ -368,20 +423,40 @@ class PreparedLingMoE:
         self.expert_swiglu_limit = expert_swiglu_limit
         self.shared_swiglu_limit = shared_swiglu_limit
         exp = weights.experts
-        intermediate = int(exp.w2_weight.shape[2])
-        num_experts = int(exp.w1_weight.shape[0])
-        self._fp8_scratch_shapes = _sm12x_moe_scratch_shapes(
-            rows, self.num_experts_per_tok, hidden, intermediate, num_experts
-        )
-        if session is not None and device.type == "cuda":
-            self._register_sm12x_warmup(
-                session,
-                rows=rows,
-                hidden=hidden,
-                intermediate=intermediate,
-                num_experts=num_experts,
-                device=device,
+        self._is_bvt = isinstance(exp, BvtPair8kExpertsWeights)
+        if self._is_bvt:
+            from b12x.moe._shared.p8.bvt33.runtime import bvt33_capacity_scratch_nbytes
+
+            self._bvt_runtime_id = _register_bvt33_runtime(exp.runtime)
+            self._bvt_scratch_bytes = bvt33_capacity_scratch_nbytes(
+                exp.runtime.program_spec, rows
             )
+            self._fp8_scratch_shapes = None
+            if session is not None and device.type == "cuda":
+                self._register_bvt33_warmup(
+                    session,
+                    rows=rows,
+                    hidden=hidden,
+                    num_experts=int(exp.num_experts),
+                    device=device,
+                )
+        else:
+            self._bvt_runtime_id = 0
+            self._bvt_scratch_bytes = 0
+            intermediate = int(exp.w2_weight.shape[2])
+            num_experts = int(exp.w1_weight.shape[0])
+            self._fp8_scratch_shapes = _sm12x_moe_scratch_shapes(
+                rows, self.num_experts_per_tok, hidden, intermediate, num_experts
+            )
+            if session is not None and device.type == "cuda":
+                self._register_sm12x_warmup(
+                    session,
+                    rows=rows,
+                    hidden=hidden,
+                    intermediate=intermediate,
+                    num_experts=num_experts,
+                    device=device,
+                )
 
         # Ling-3.3-flash specifies router_dtype="fp32"; run router GEMM directly in FP32.
         self.shared_expert = (
@@ -480,6 +555,64 @@ class PreparedLingMoE:
 
         register_finalizer(session, _warmup)
 
+    def _register_bvt33_warmup(
+        self,
+        session,
+        *,
+        rows: int,
+        hidden: int,
+        num_experts: int,
+        device: torch.device,
+    ) -> None:
+        exp = self.weights.experts
+        assert isinstance(exp, BvtPair8kExpertsWeights)
+        offset = int(exp.expert_offset)
+        rid = self._bvt_runtime_id
+        sbytes = self._bvt_scratch_bytes
+        key = (
+            "bvt33",
+            int(rows),
+            int(hidden),
+            int(num_experts),
+            offset,
+            rid,
+            str(device),
+        )
+        seen = _SESSION_MOE_WARMUP_KEYS.setdefault(session, set())
+        if key in seen:
+            return
+        seen.add(key)
+
+        def _warmup() -> None:
+            x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+            base_ids = (
+                torch.arange(self.num_experts_per_tok, dtype=torch.int32, device=device)
+                .remainder(num_experts)
+                .add(offset)
+            )
+            total = (
+                int(exp.total_experts)
+                if exp.total_experts is not None
+                else int(self.weights.router_weight.shape[0])
+            )
+            if total > num_experts and self.num_experts_per_tok > 1:
+                base_ids[-1] = (offset + num_experts) % total
+            topk_idx = base_ids.unsqueeze(0).expand(rows, -1).contiguous()
+            topk_w = torch.full(
+                (rows, self.num_experts_per_tok),
+                1.0 / max(self.num_experts_per_tok, 1),
+                dtype=torch.float32,
+                device=device,
+            )
+            route_idx, route_w = _mask_ep_routes(
+                topk_idx, topk_w, expert_offset=offset, num_experts=num_experts
+            )
+            scratch = torch.empty((sbytes,), dtype=torch.uint8, device=device)
+            out = torch.empty_like(x)
+            _ling33_bvt33_moe_op(x, route_idx, route_w, scratch, out, rid)
+
+        register_finalizer(session, _warmup)
+
     def __call__(self, source: torch.Tensor) -> torch.Tensor:
         router_logits = F.linear(source.float(), self.weights.router_weight)
         topk_idx, topk_weight = route_group_limited_sigmoid(
@@ -493,6 +626,36 @@ class PreparedLingMoE:
         )
         exp = self.weights.experts
         tokens, hidden = int(source.shape[0]), int(source.shape[1])
+        if self._is_bvt:
+            assert isinstance(exp, BvtPair8kExpertsWeights)
+            from b12x.moe._shared.p8.bvt33.runtime import bvt33_capacity_scratch_nbytes
+
+            num_experts = int(exp.num_experts)
+            off_arg = (
+                exp.expert_offset_tensor
+                if exp.expert_offset_tensor is not None
+                else int(exp.expert_offset)
+            )
+            route_idx, route_w = _mask_ep_routes(
+                topk_idx,
+                topk_weight,
+                expert_offset=off_arg,
+                num_experts=num_experts,
+            )
+            sbytes = bvt33_capacity_scratch_nbytes(exp.runtime.program_spec, tokens)
+            scratch = torch.empty((sbytes,), dtype=torch.uint8, device=source.device)
+            routed = torch.empty_like(source)
+            _ling33_bvt33_moe_op(
+                source.contiguous(),
+                route_idx,
+                route_w,
+                scratch,
+                routed,
+                self._bvt_runtime_id,
+            )
+            if self.shared_expert is not None:
+                routed = routed + self.shared_expert(source)
+            return routed
         num_experts = int(exp.w1_weight.shape[0])
         intermediate = int(exp.w2_weight.shape[2])
         if self._fp8_scratch_shapes[2][0] == tokens * self.num_experts_per_tok:

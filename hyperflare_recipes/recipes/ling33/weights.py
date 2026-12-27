@@ -36,6 +36,7 @@ from .kda import KDALayerWeights
 from .mla import MLALayerWeights
 from .moe import (
     BlockFP8ExpertsWeights,
+    BvtPair8kExpertsWeights,
     DenseMLPWeights,
     MoELayerWeights,
 )
@@ -364,6 +365,7 @@ def _load_fused_linears(
                 )
                 w_pad[: w.shape[0]].copy_(w)
                 w = w_pad
+                del w_pad
                 if is_fp8 and s is not None:
                     s_rows = pad_each_rows_to // BLOCK_SIZE
                     s_pad = torch.zeros(
@@ -371,6 +373,7 @@ def _load_fused_linears(
                     )
                     s_pad[: s.shape[0]].copy_(s.float())
                     s = s_pad
+                    del s_pad
             ws.append(w if is_fp8 else w.to(torch.bfloat16))
             if is_fp8 and s is not None:
                 ss.append(s.to(torch.float32))
@@ -444,6 +447,13 @@ class Ling33WeightLoader:
         vocab_r0, vocab_r1 = shard.padded_partition(cfg.vocab_size, alignment=64)
         vocab_local = vocab_r1 - vocab_r0
 
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+        bvt_source = detect_bvt_checkpoint(
+            self.snapshot,
+            expected_layers=tuple(range(cfg.first_k_dense_replace, cfg.num_layers)),
+            world_size=world,
+        )
         before_bytes = (
             torch.cuda.memory_allocated(device) if device.type == "cuda" else 0
         )
@@ -693,9 +703,43 @@ class Ling33WeightLoader:
                         ),
                         valid_intermediate=shared_local,
                     )
-                    experts = self._load_experts(
-                        loader, mp, e_start, e_local, cfg.num_experts
-                    )
+                    if bvt_source is not None:
+                        from hyperflare_recipes.components.bvt_moe import (
+                            load_bvt_pair8k_layer,
+                        )
+
+                        lim = cfg.expert_swiglu_limits[idx]
+                        prepared_bvt = load_bvt_pair8k_layer(
+                            bvt_source,
+                            layer=idx,
+                            tp_rank=shard.rank,
+                            world_size=world,
+                            device=device,
+                            num_experts=e_local,
+                            top_k=cfg.num_experts_per_tok,
+                            hidden_size=cfg.hidden_size,
+                            local_intermediate_size=cfg.moe_intermediate_size,
+                            global_intermediate_size=cfg.moe_intermediate_size,
+                            default_swiglu_limit=0.0 if lim is None else float(lim),
+                        )
+                        p8_rt = prepared_bvt._impl.representation.value.p8.runtime
+                        expert_offset_t = persistent_copy(
+                            torch.tensor([e_start], dtype=torch.int32, device=device)
+                        )
+                        experts = BvtPair8kExpertsWeights(
+                            prepared=prepared_bvt,
+                            runtime=p8_rt,
+                            num_experts=e_local,
+                            hidden_size=cfg.hidden_size,
+                            intermediate_size=cfg.moe_intermediate_size,
+                            expert_offset=e_start,
+                            expert_offset_tensor=expert_offset_t,
+                            total_experts=cfg.num_experts,
+                        )
+                    else:
+                        experts = self._load_experts(
+                            loader, mp, e_start, e_local, cfg.num_experts
+                        )
                     mlp = MoELayerWeights(
                         router_weight=router_w,
                         expert_bias=expert_bias,
