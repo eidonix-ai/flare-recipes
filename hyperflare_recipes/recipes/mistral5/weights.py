@@ -148,14 +148,26 @@ def validate_checkpoint_inventory(
     include_vision: bool = True,
 ) -> dict[str, int]:
     """Verify every checkpoint tensor matches the expected name, dtype, and shape schema."""
+    from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+    bvt_source = detect_bvt_checkpoint(manifest.snapshot)
+    bvt_layers = frozenset(bvt_source.layers) if bvt_source is not None else frozenset()
     expected = manifest.config.expected_checkpoint_tensors(
         include_mtp=include_mtp, include_vision=include_vision
     )
+    if bvt_layers:
+        expected = {
+            k: v
+            for k, v in expected.items()
+            if not (k.startswith("layers.") and ".experts." in k and int(k.split(".")[1]) in bvt_layers)
+        }
     actual: dict[str, tuple[str, tuple[int, ...]]] = {}
     for name, meta in manifest.tensors.items():
         if not include_mtp and name.startswith("mtp_"):
             continue
         if not include_vision and name.startswith(_VISION_PREFIXES):
+            continue
+        if bvt_layers and ".bvt_tp" in name:
             continue
         actual[name] = (meta.dtype, meta.shape)
 
@@ -718,6 +730,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self._overlay_keys: set[str] = set()
         self._overlay_storage_ptrs: set[int] = set()
         self._overlay_copied_bytes: int = 0
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot)
 
     def __enter__(self):
         super().__enter__()
@@ -853,6 +868,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if not self.include_mtp and name.startswith("mtp_"):
                 continue
             if not self.include_vision and name.startswith(_VISION_PREFIXES):
+                continue
+            if self._bvt_source is not None and ".bvt_tp" in name:
                 continue
             if self.prefixes is not None and not name.startswith(self.prefixes):
                 continue
@@ -1282,8 +1299,31 @@ class Mistral5WeightLoader(DirectWeightLoader):
         prepare_b12x: bool = True,
         temporary: bool = False,
     ) -> PreparedExperts | RoutedMXFP4Weights:
-        """Load packed MXFP4 routed experts sharded along ``expert_hidden_dim / tp``."""
+        """Load packed MXFP4 (or standalone HF BVT PAIR8K) routed experts sharded along ``expert_hidden_dim / tp``."""
         self._require_open()
+        if self._bvt_source is not None and prefix.startswith("layers."):
+            parts = prefix.split(".")
+            layer_idx = int(parts[1])
+            if layer_idx in self._bvt_source.layers:
+                from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
+
+                moe_cfg = self.config.moe
+                _bvt_entry = self._bvt_source.require_shard(layer_idx, self.shard.rank)
+                _bvt_meta = self._bvt_source.resolve_shard_meta(_bvt_entry)
+                _local_inter = int(_bvt_meta.get("intermediate", moe_cfg.expert_hidden_dim // self.shard.world_size))
+                return load_bvt_pair8k_layer(
+                    self._bvt_source,
+                    layer=layer_idx,
+                    tp_rank=self.shard.rank,
+                    world_size=self.shard.world_size,
+                    device=self.device,
+                    num_experts=moe_cfg.num_experts,
+                    top_k=moe_cfg.num_experts_per_tok,
+                    hidden_size=moe_cfg.expert_latent_dim,
+                    local_intermediate_size=_local_inter,
+                    global_intermediate_size=_local_inter * self.shard.world_size,
+                    default_swiglu_limit=float(self.config.squared_relu_tanh_clamp_scale or 16.0),
+                )
         moe_cfg = self.config.moe
         ids = tuple(range(moe_cfg.num_experts)) if expert_ids is None else tuple(expert_ids)
         if not ids:

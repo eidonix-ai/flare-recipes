@@ -760,6 +760,22 @@ class Mistral5Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        snap = getattr(context, "snapshot", None)
+        if snap is not None and context.world_size is not None:
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint, estimate_bvt_rank_bytes
+
+            bvt_src = detect_bvt_checkpoint(snap)
+            if bvt_src is not None:
+                is_fl = _is_flash_checkpoint(context.checkpoint)
+                native_exp = _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES if is_fl else _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES
+                bvt_rank_bytes = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                weights_bytes = max(0, weights_bytes - native_exp // context.world_size + bvt_rank_bytes)
+                params_f = Path(snap) / "params.json"
+                if is_fl and params_f.is_file():
+                    p_raw = json.loads(params_f.read_text())
+                    if isinstance(p_raw.get("quantization"), dict):
+                        # 135 eligible BF16 dense linears (9.88 GiB) packed to MXFP8 (~4.78 GiB saved across ranks)
+                        weights_bytes = max(0, weights_bytes - 5_130_000_000 // context.world_size)
         is_flash = _is_flash_checkpoint(context.checkpoint)
         hidden_size = _FLASH_HIDDEN_SIZE if is_flash else _NANO_HIDDEN_SIZE
         spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
