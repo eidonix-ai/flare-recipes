@@ -335,8 +335,10 @@ def load_bvt_pair8k_layer(
     raw_meta = source.resolve_shard_meta(entry)
     w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
     activation = str(raw_meta.get("activation", "silu")).strip().lower()
+    gated = bool(raw_meta.get("gated", activation != "clamped_relu2"))
     meta_str = {
         "codec_contract": source.codec_contract,
+        "gated": "1" if gated else "0",
         "activation": activation,
         "num_experts": str(raw_meta.get("num_experts", num_experts)),
         "apply_h128_in": "1" if raw_meta.get("apply_h128_in", True) else "0",
@@ -362,6 +364,7 @@ def load_bvt_pair8k_layer(
         topk=int(top_k),
         hidden=int(hidden_size),
         intermediate=int(local_intermediate_size),
+        gated=gated,
         activation=activation,
         swiglu_limit=clamp_val,
     )
