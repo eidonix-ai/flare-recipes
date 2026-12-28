@@ -288,6 +288,9 @@ class ModelConfig:
             from .exl3 import validate_exl3_quantization
 
             validate_exl3_quantization(quant)
+        elif method == "bvt":
+            if quant.get("codec_contract") != "bvt_pair_e4m3_v1":
+                raise ValueError(f"Unsupported DeepSeek V4.1 BVT codec_contract: {quant.get('codec_contract')!r}")
         else:
             if method == "mxfp4_csf" and (type(quant.get("format_version")) is not int
                     or quant["format_version"] != 1 or quant.get("weight_scale_encoding") != "csf"):

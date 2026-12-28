@@ -88,6 +88,7 @@ class DeepSeek41Checkpoint(Checkpoint):
     exl3_replicated_bytes: int = 0
     exl3_draft_replicated_bytes: int = 0
     exl3_estimate: Any | None = None
+    bvt_tp_degree: int | None = None
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
@@ -503,7 +504,10 @@ class DeepSeek41Parameters(RecipeParameters):
                                     continue
                         if viable:
                             sizes = tuple(viable)
-        if not self.tiered_moe_offload.enabled:
+        bvt_tp = getattr(context.checkpoint, "bvt_tp_degree", None)
+        if bvt_tp is not None:
+            sizes = tuple(size for size in sizes if size == int(bvt_tp))
+        elif not self.tiered_moe_offload.enabled:
             if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
@@ -785,19 +789,6 @@ class DeepSeek41Parameters(RecipeParameters):
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        snap = getattr(context, "snapshot", None)
-        if snap is not None and context.world_size is not None and context.world_size >= 1:
-            from hyperflare_recipes.components.bvt_moe import (
-                detect_bvt_checkpoint,
-                estimate_bvt_rank_bytes,
-            )
-
-            bvt_src = detect_bvt_checkpoint(snap)
-            if bvt_src is not None:
-                bvt_exp_bytes = estimate_bvt_rank_bytes(bvt_src, rank=0)
-                # Replace native MXFP4 routed expert bytes (~40L * 384E * 3 * 5120 * 2304 * 0.53125 / ws)
-                native_mxfp4_exp = (40 * 384 * 3 * 5120 * 2304 * 17 // 32) // context.world_size
-                weights_bytes = max(0, weights_bytes - native_mxfp4_exp) + bvt_exp_bytes
         shared_extents_active = (
             self.tiered_moe_offload.uses_shared_extents
             and self._supports_shared_extents_gpus(context)
@@ -1034,6 +1025,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         is_sm121=is_sm121,
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
         policy=policy,
+        bvt_tp_degree=getattr(plan.checkpoint, "bvt_tp_degree", None),
         **extra_config,
     )
     if plan.world_size == 1:
@@ -1077,6 +1069,30 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
     exl3 = _inspect_exl3_replacement(metadata, replacement)
     if exl3 is not None:
         return exl3
+    from hyperflare_recipes.components.bvt_moe import (
+        detect_bvt_checkpoint,
+        estimate_bvt_rank_bytes,
+    )
+
+    bvt_src = detect_bvt_checkpoint(metadata)
+    if bvt_src is not None:
+        bvt_total_bytes = sum(
+            estimate_bvt_rank_bytes(bvt_src, rank=rk) for rk in bvt_src.ranks
+        )
+        non_moe_bytes = max(
+            0,
+            replacement.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
+        )
+        device_bytes = bvt_total_bytes + non_moe_bytes
+        base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+        base_fields.update(
+            device_bytes=device_bytes,
+            draft_bytes=replacement.draft_bytes,
+            scale_compressed_device_bytes={"csf": device_bytes},
+            ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
+            plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),
+        )
+        return DeepSeek41Checkpoint(**base_fields, bvt_tp_degree=int(bvt_src.tp_degree))
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)

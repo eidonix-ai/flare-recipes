@@ -446,6 +446,7 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
     is_exl3: bool = False
+    bvt_tp_degree: int | None = None
     policy: DeepSeek41TP3Policy | None = None
 
     @property
@@ -666,10 +667,13 @@ class PreparationConfig(BasePreparationConfig):
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 6) if self.is_exl3
+                (int(self.bvt_tp_degree),) if self.bvt_tp_degree is not None
                 else (
-                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                    else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                    (1, 2, 3, 6) if self.is_exl3
+                    else (
+                        (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                        else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                    )
                 )
             )
         )
