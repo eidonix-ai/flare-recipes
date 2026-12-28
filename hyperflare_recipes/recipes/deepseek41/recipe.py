@@ -785,6 +785,19 @@ class DeepSeek41Parameters(RecipeParameters):
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        snap = getattr(context, "snapshot", None)
+        if snap is not None and context.world_size is not None and context.world_size >= 1:
+            from hyperflare_recipes.components.bvt_moe import (
+                detect_bvt_checkpoint,
+                estimate_bvt_rank_bytes,
+            )
+
+            bvt_src = detect_bvt_checkpoint(snap)
+            if bvt_src is not None:
+                bvt_exp_bytes = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                # Replace native MXFP4 routed expert bytes (~40L * 384E * 3 * 5120 * 2304 * 0.53125 / ws)
+                native_mxfp4_exp = (40 * 384 * 3 * 5120 * 2304 * 17 // 32) // context.world_size
+                weights_bytes = max(0, weights_bytes - native_mxfp4_exp) + bvt_exp_bytes
         shared_extents_active = (
             self.tiered_moe_offload.uses_shared_extents
             and self._supports_shared_extents_gpus(context)

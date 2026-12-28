@@ -522,6 +522,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot)
         if self.config.is_exl3:
             self.trellismx_source = None
         elif trellismx_source is _UNSET:
@@ -887,6 +890,22 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 swiglu_limit=text["swiglu_limit"],
                 layer=layer,
                 draft=draft,
+            )
+        if not draft and self._bvt_source is not None and layer is not None and layer in self._bvt_source.layers:
+            from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
+
+            return load_bvt_pair8k_layer(
+                self._bvt_source,
+                layer=layer,
+                tp_rank=self.shard.rank,
+                world_size=self.shard.world_size,
+                device=self.device,
+                num_experts=text["n_routed_experts"],
+                top_k=text["num_experts_per_tok"],
+                hidden_size=text["hidden_size"],
+                local_intermediate_size=interval[1] - interval[0],
+                global_intermediate_size=text["moe_intermediate_size"],
+                default_swiglu_limit=float(text["swiglu_limit"]),
             )
         if not draft and self.trellismx_source is not None:
             if layer is None:
