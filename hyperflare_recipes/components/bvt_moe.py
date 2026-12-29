@@ -358,6 +358,10 @@ def load_bvt_pair8k_layer(
         meta_str["sign_xor_mode"] = str(raw_meta["sign_xor_mode"])
     if raw_meta.get("tile_layout"):
         meta_str["tile_layout"] = str(raw_meta["tile_layout"])
+    for rate_key in ("rate_ids", "rate_k_step", "rate_s_bits"):
+        if raw_meta.get(rate_key) is not None:
+            val = raw_meta[rate_key]
+            meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
     clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
 
     runtime = Bvt33Pair8kNativeTPMoE(
