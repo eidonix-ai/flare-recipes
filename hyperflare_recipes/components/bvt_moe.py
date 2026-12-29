@@ -35,8 +35,8 @@ __all__ = [
 ]
 
 _SUPPORTED_CODEC_CONTRACTS = frozenset({"bvt_pair_e4m3_v1"})
-_SUPPORTED_PAIR8K_FORMATS = frozenset({"bvt_v33_pair8k"})
-_SUPPORTED_PAIR8K_CODEBOOKS = frozenset({"e4m3_pair8k"})
+_SUPPORTED_PAIR8K_FORMATS = frozenset({"bvt_v33_pair8k", "bvt_v4_n32k64"})
+_SUPPORTED_PAIR8K_CODEBOOKS = frozenset({"e4m3_pair8k", "hyb_e4m3"})
 _REQUIRED_SHARD_TENSORS = (
     "w1_codes",
     "w1_expert_offsets",
@@ -57,6 +57,10 @@ _TOP_LEVEL_META_KEYS = (
     "w2_output_h512_fused",
     "lut",
     "sign_xor_mode",
+    "tile_layout",
+    "rate_ids",
+    "rate_k_step",
+    "rate_s_bits",
     "num_experts",
     "hidden_in",
     "intermediate",
@@ -350,8 +354,10 @@ def load_bvt_pair8k_layer(
     }
     if isinstance(raw_meta.get("lut"), dict):
         meta_str["lut"] = json.dumps(raw_meta["lut"], sort_keys=True)
-    elif "sign_xor_mode" in raw_meta:
+    if "sign_xor_mode" in raw_meta:
         meta_str["sign_xor_mode"] = str(raw_meta["sign_xor_mode"])
+    if raw_meta.get("tile_layout"):
+        meta_str["tile_layout"] = str(raw_meta["tile_layout"])
     clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
 
     runtime = Bvt33Pair8kNativeTPMoE(

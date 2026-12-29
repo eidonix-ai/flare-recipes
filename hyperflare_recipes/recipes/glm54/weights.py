@@ -411,6 +411,8 @@ class Glm54WeightLoader(DirectWeightLoader):
             raise ValueError(
                 f"{prefix}: expected bfloat16 or mxfp8, got {self.linear_format(prefix)}"
             )
+        import torch
+
         sname = self._scale_name_for(prefix)
         w_fp8 = self.load_tensor(f"{prefix}.weight", extent=extent, temporary=True)
         sc_u8 = self.load_tensor(f"{prefix}.{sname}", extent=extent, temporary=True)
