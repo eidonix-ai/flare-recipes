@@ -743,7 +743,7 @@ class PreparationConfig(BasePreparationConfig):
                     roce_chain=self.roce_chain,
                 ),
                 tiered_offload=self.tiered_moe_offload.enabled,
-                trellismx=self.trellismx_sidecar_sha256 is not None,
+                trellismx=(self.trellismx_sidecar_sha256 is not None or self.bvt_tp_degree is not None),
                 dcp=self.dcp,
                 dcp_degree=self.dcp_degree if self.dcp else None,
                 speculative_graph_budget=int(
@@ -3758,7 +3758,9 @@ def _prepare_rank_impl(
             release_unused()
             torch.cuda.empty_cache()
 
-        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
+            config.bvt_tp_degree is not None and not config.tiered_moe_offload.enabled
+        )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
             is_trellismx=is_trellismx,

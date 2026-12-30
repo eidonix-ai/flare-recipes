@@ -23,7 +23,7 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
@@ -326,15 +326,39 @@ def load_bvt_pair8k_layer(
     """Load one PAIR8K MoE layer from a standalone HF BVT checkpoint into ``CoreStorage``."""
     from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
     from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
+    from hyperflare_recipes.components.tiered_moe.packer import layer_transient_scope
 
     source.require_tp_degree(world_size)
     entry = source.require_shard(layer, tp_rank)
     shard_path = source.root_dir / entry.file
 
-    cpu_tensors: dict[str, torch.Tensor] = {}
+    # Stage heavy BVT weight banks directly from host into CoreStorage persistent arenas
+    # so Bvt33Pair8kNativeTPMoE reuses them zero-copy without bloating the outer transient pool.
+    _PERSISTENT_SHARD_DTYPES = {
+        "w1_codes": torch.uint8,
+        "w1_expert_offsets": torch.int64,
+        "w1_expert_rates": torch.uint8,
+        "w1_row_scales": torch.float16,
+        "w2_codes": torch.uint8,
+        "w2_expert_offsets": torch.int64,
+        "w2_expert_rates": torch.uint8,
+        "w2_row_scales": torch.float16,
+    }
+    staged_tensors: dict[str, torch.Tensor] = {}
     with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
         for raw_k, hf_k in entry.key_mapping.items():
-            cpu_tensors[raw_k] = fh.get_tensor(hf_k)
+            t_cpu = fh.get_tensor(hf_k)
+            target_dt = _PERSISTENT_SHARD_DTYPES.get(raw_k)
+            if target_dt is not None and torch.device(device).type == "cuda":
+                if t_cpu.dtype != target_dt or not t_cpu.is_contiguous():
+                    t_cpu = t_cpu.to(dtype=target_dt).contiguous()
+                pt = persistent_empty(t_cpu.shape, target_dt, device)
+                pt.copy_(t_cpu)
+                record_numeric_tensor(pt)
+                staged_tensors[raw_k] = pt
+                del t_cpu
+            else:
+                staged_tensors[raw_k] = t_cpu
 
     raw_meta = source.resolve_shard_meta(entry)
     w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
@@ -364,57 +388,61 @@ def load_bvt_pair8k_layer(
             meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
     clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
 
-    runtime = Bvt33Pair8kNativeTPMoE(
-        cpu_tensors,
-        meta_str,
-        layer=int(layer),
-        tp_rank=int(tp_rank),
-        world_size=int(world_size),
-        device=device,
-        topk=int(top_k),
-        hidden=int(hidden_size),
-        intermediate=int(local_intermediate_size),
-        gated=gated,
-        activation=activation,
-        swiglu_limit=clamp_val,
-    )
-    runtime.sidecar_manifest_sha256 = source.manifest_sha256
-    del cpu_tensors
-
-    # Persist all runtime tensors into CoreStorage immediately and release transient allocations.
-    for attr in runtime.persistent_tensors:
-        old_t = getattr(runtime, attr, None)
-        if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
-            pt = persistent_copy(old_t)
-            record_numeric_tensor(pt)
-            setattr(runtime, attr, pt)
-            del old_t
-    torch.cuda.empty_cache()
-
-    prepared = prepare_trellismx_bvt32_experts(
-        runtime,
-        meta_str,
-        top_k=int(top_k),
-        global_intermediate_size=int(global_intermediate_size),
-    )
-
-    impl = prepared._impl
-    rep = getattr(impl, "representation", None)
-    if rep is not None:
-        val = rep.value
-        unit_p = persistent_copy(val.w13_global_scale)
-        record_numeric_tensor(unit_p)
-        val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
-        rep = dataclasses.replace(rep, value=val)
-        impl = dataclasses.replace(
-            impl,
-            a1_gscale=unit_p,
-            a2_gscale=unit_p,
-            w1_alphas=unit_p,
-            w2_alphas=unit_p,
-            representation=rep,
+    with layer_transient_scope():
+        runtime = Bvt33Pair8kNativeTPMoE(
+            staged_tensors,
+            meta_str,
+            layer=int(layer),
+            tp_rank=int(tp_rank),
+            world_size=int(world_size),
+            device=device,
+            topk=int(top_k),
+            hidden=int(hidden_size),
+            intermediate=int(local_intermediate_size),
+            gated=gated,
+            activation=activation,
+            swiglu_limit=clamp_val,
         )
-        prepared = dataclasses.replace(prepared, _impl=impl)
+        runtime.sidecar_manifest_sha256 = source.manifest_sha256
+        del staged_tensors
+
+        # Persist remaining small runtime tensors (LUT + boundary vectors) into CoreStorage.
+        for attr in runtime.persistent_tensors:
+            if attr in _PERSISTENT_SHARD_DTYPES and torch.device(device).type == "cuda":
+                continue
+            old_t = getattr(runtime, attr, None)
+            if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                pt = persistent_copy(old_t)
+                record_numeric_tensor(pt)
+                setattr(runtime, attr, pt)
+                del old_t
+
+        prepared = prepare_trellismx_bvt32_experts(
+            runtime,
+            meta_str,
+            top_k=int(top_k),
+            global_intermediate_size=int(global_intermediate_size),
+        )
+
+        impl = prepared._impl
+        rep = getattr(impl, "representation", None)
+        if rep is not None:
+            val = rep.value
+            unit_p = persistent_copy(val.w13_global_scale)
+            record_numeric_tensor(unit_p)
+            val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
+            rep = dataclasses.replace(rep, value=val)
+            impl = dataclasses.replace(
+                impl,
+                a1_gscale=unit_p,
+                a2_gscale=unit_p,
+                w1_alphas=unit_p,
+                w2_alphas=unit_p,
+                representation=rep,
+            )
+            prepared = dataclasses.replace(prepared, _impl=impl)
+            del val, rep, impl, unit_p
+        gc.collect()
 
     _drop_page_cache(shard_path)
     gc.collect()

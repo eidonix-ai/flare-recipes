@@ -431,7 +431,10 @@ class DeepSeek41Parameters(RecipeParameters):
             else (
                 context is not None
                 and not _is_exl3_checkpoint(context.checkpoint)
-                and _trellismx_sidecar_bytes(context.checkpoint) is not None
+                and (
+                    _trellismx_sidecar_bytes(context.checkpoint) is not None
+                    or getattr(context.checkpoint, "bvt_tp_degree", None) is not None
+                )
             )
         )
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
@@ -729,7 +732,10 @@ class DeepSeek41Parameters(RecipeParameters):
         if (
             not self.tiered_moe_offload.enabled
             and context.world_size == 2
-            and _trellismx_sidecar_bytes(context.checkpoint) is not None
+            and (
+                _trellismx_sidecar_bytes(context.checkpoint) is not None
+                or getattr(context.checkpoint, "bvt_tp_degree", None) is not None
+            )
         ):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
             # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
@@ -1002,7 +1008,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     policy = plan.parameters.resolve_policy(
         param_ctx,
         world_size=plan.world_size,
-        trellismx=(tmx_source is not None),
+        trellismx=(tmx_source is not None or getattr(plan.checkpoint, "bvt_tp_degree", None) is not None),
         is_sm121=is_sm121,
         is_roce=(
             is_dcp_roce_topology(

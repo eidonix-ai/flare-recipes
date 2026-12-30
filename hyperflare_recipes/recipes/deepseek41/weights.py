@@ -632,6 +632,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def block_size(self):
         if getattr(self.config, "is_exl3", False):
             return 32
+        if (
+            "weight_block_size" not in self.config.quantization
+            and (
+                self._bvt_source is not None
+                or self.config.quantization.get("quant_method") == "bvt"
+            )
+        ):
+            return 32
         return super().block_size
 
     def _manifest_names(self) -> frozenset[str]:

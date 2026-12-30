@@ -523,6 +523,8 @@ def _inspect_trellismx_p8(
     except Exception:
         return None
     p8_moe = attachment.runtime
+    if bool(getattr(p8_moe, "is_bvt32", False)) or bool(getattr(p8_moe, "is_bvt33_pair8k", False)):
+        return None
     if not (bool(getattr(p8_moe, "full_coupled", False)) and bool(getattr(p8_moe, "deterministic_output", False))):
         return None
     if hidden_size % 512 != 0:
