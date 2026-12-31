@@ -17,6 +17,15 @@ from ignition.preparation.persistent import _ACTIVE_STORAGE
 
 _PRED_PARAMS: dict[int, tuple[float, float, float, float, float, float, float, int]] = {}
 _PRED_PARAM_HANDLES = itertools.count(1)
+_BVT33_RUNTIMES: dict[int, Any] = {}
+_BVT33_RUNTIME_HANDLES = itertools.count(1)
+
+
+def register_bvt33_runtime(runtime: Any) -> int:
+    """Register an external-pool BVT33 runtime behind an integer handle for AOT-safe dispatch."""
+    handle = next(_BVT33_RUNTIME_HANDLES)
+    _BVT33_RUNTIMES[handle] = runtime
+    return handle
 
 
 def register_pred_params(
@@ -1265,6 +1274,354 @@ def _op_add_bf16_if_active(
 
 @_op_add_bf16_if_active.register_fake
 def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_bind_bvt33_hits",
+    mutates_args=("w1_offsets_0", "w2_offsets_0", "w1_offsets_1", "w2_offsets_1", "local_ids_dep"),
+)
+def _op_bind_bvt33_hits(
+    dir_meta: torch.Tensor,
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    vram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_w1_bytes: torch.Tensor,
+    rate_atom_bytes: torch.Tensor,
+    w1_offsets_0: torch.Tensor,
+    w2_offsets_0: torch.Tensor,
+    local_ids_dep: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    cache_dir: str,
+    w1_offsets_1: torch.Tensor | None = None,
+    w2_offsets_1: torch.Tensor | None = None,
+) -> None:
+    del local_ids_dep
+    _kernel_mod(cache_dir).tiered_moe_bind_bvt33_hits(
+        dir_meta,
+        active_count,
+        active_reads[0],
+        active_reads[1],
+        active_reads[2],
+        vram_slot_byte_off,
+        expert_rate_all,
+        rate_w1_bytes,
+        rate_atom_bytes,
+        w1_offsets_0,
+        w2_offsets_0,
+        layer,
+        num_experts,
+        w1_offsets_1,
+        w2_offsets_1,
+    )
+
+
+@_op_bind_bvt33_hits.register_fake
+def _fake_bind_bvt33_hits(
+    dir_meta,
+    active_count,
+    active_reads,
+    vram_slot_byte_off,
+    expert_rate_all,
+    rate_w1_bytes,
+    rate_atom_bytes,
+    w1_offsets_0,
+    w2_offsets_0,
+    local_ids_dep,
+    layer,
+    num_experts,
+    cache_dir,
+    w1_offsets_1=None,
+    w2_offsets_1=None,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_wait_and_bind_bvt33",
+    mutates_args=(
+        "dir_meta",
+        "w1_offsets_0",
+        "w2_offsets_0",
+        "w1_offsets_1",
+        "w2_offsets_1",
+        "local_ids_dep",
+    ),
+)
+def _op_wait_and_bind_bvt33(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    vram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_w1_bytes: torch.Tensor,
+    rate_atom_bytes: torch.Tensor,
+    w1_offsets_0: torch.Tensor,
+    w2_offsets_0: torch.Tensor,
+    local_ids_dep: torch.Tensor,
+    pred_order_dep: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    cache_dir: str,
+    w1_offsets_1: torch.Tensor | None = None,
+    w2_offsets_1: torch.Tensor | None = None,
+    misses_only: int = 0,
+) -> None:
+    del local_ids_dep, pred_order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, _comp_expected = _canonical_state_reads(state_reads)
+    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_bvt33(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3], state_reads[4], state_reads[5],
+        state_reads[8], state_reads[9],
+        state_reads[12], state_reads[15], state_reads[17], state_reads[19],
+        active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
+        vram_slot_byte_off, expert_rate_all, rate_w1_bytes, rate_atom_bytes,
+        w1_offsets_0, w2_offsets_0,
+        layer, num_experts,
+        w1_offsets_1, w2_offsets_1,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _wait_n_cmds_read(active_reads),
+        misses_only,
+    )
+
+
+@_op_wait_and_bind_bvt33.register_fake
+def _fake_wait_and_bind_bvt33(
+    dir_meta,
+    state_reads,
+    active_count,
+    active_reads,
+    vram_slot_byte_off,
+    expert_rate_all,
+    rate_w1_bytes,
+    rate_atom_bytes,
+    w1_offsets_0,
+    w2_offsets_0,
+    local_ids_dep,
+    pred_order_dep,
+    layer,
+    num_experts,
+    cache_dir,
+    w1_offsets_1=None,
+    w2_offsets_1=None,
+    misses_only=0,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_bvt33_tiled_plan",
+    mutates_args=(
+        "dir_meta",
+        "out_pass0_ids",
+        "out_pass0_weights",
+        "cold_count",
+        "w1_offsets_0",
+        "w2_offsets_0",
+        "w1_offsets_1",
+        "w2_offsets_1",
+    ),
+)
+def _op_bvt33_tiled_plan(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    out_pass0_ids: torch.Tensor,
+    out_pass0_weights: torch.Tensor,
+    cold_experts: torch.Tensor,
+    cold_count: torch.Tensor,
+    wave_slots: torch.Tensor,
+    wave_comp: torch.Tensor,
+    wave_cookies: torch.Tensor,
+    wave_rslots: torch.Tensor,
+    vram_slot_byte_off: torch.Tensor,
+    ram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_bytes: torch.Tensor,
+    rate_w1_bytes: torch.Tensor,
+    rate_atom_bytes: torch.Tensor,
+    w1_offsets_0: torch.Tensor,
+    w2_offsets_0: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    wave_cap: int,
+    cache_dir: str,
+    w1_offsets_1: torch.Tensor | None = None,
+    w2_offsets_1: torch.Tensor | None = None,
+    wave_n_cmds: torch.Tensor | None = None,
+    atoms_per_expert: int = 0,
+) -> None:
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, comp_expected = _canonical_state_reads(state_reads)
+    _kernel_mod(cache_dir).tiered_moe_bvt33_tiled_plan(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3],
+        state_reads[4], state_reads[5], state_reads[6], state_reads[7],
+        state_reads[8], state_reads[9], state_reads[10],
+        state_reads[11],
+        state_reads[12], state_reads[13], state_reads[14], state_reads[15], state_reads[16],
+        state_reads[17], state_reads[18], state_reads[19], state_reads[20],
+        route_ids, route_weights, num_valid_tokens,
+        out_pass0_ids, out_pass0_weights,
+        cold_experts, cold_count,
+        wave_slots, wave_comp, wave_cookies, wave_rslots,
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
+        rate_w1_bytes, rate_atom_bytes,
+        w1_offsets_0, w2_offsets_0,
+        layer, num_experts, wave_cap,
+        w1_offsets_1, w2_offsets_1,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, wave_n_cmds,
+        atoms_per_expert, comp_expected,
+    )
+
+
+@_op_bvt33_tiled_plan.register_fake
+def _fake_bvt33_tiled_plan(
+    dir_meta, state_reads, route_ids, route_weights, num_valid_tokens,
+    out_pass0_ids, out_pass0_weights,
+    cold_experts, cold_count, wave_slots, wave_comp, wave_cookies, wave_rslots,
+    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
+    rate_w1_bytes, rate_atom_bytes, w1_offsets_0, w2_offsets_0,
+    layer, num_experts, wave_cap, cache_dir,
+    w1_offsets_1=None, w2_offsets_1=None, wave_n_cmds=None, atoms_per_expert=0,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_bvt33_tiled_wave_prepare",
+    mutates_args=(
+        "dir_meta",
+        "out_wave_ids",
+        "out_wave_weights",
+        "active_flag",
+        "active_count",
+        "w1_offsets_0",
+        "w2_offsets_0",
+        "w1_offsets_1",
+        "w2_offsets_1",
+    ),
+)
+def _op_bvt33_tiled_wave_prepare(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    order_dep: torch.Tensor,
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    out_wave_ids: torch.Tensor,
+    out_wave_weights: torch.Tensor,
+    active_flag: torch.Tensor,
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    cold_experts: torch.Tensor,
+    cold_count: torch.Tensor,
+    wave_slots: torch.Tensor,
+    wave_comp: torch.Tensor,
+    wave_cookies: torch.Tensor,
+    wave_rslots: torch.Tensor,
+    vram_slot_byte_off: torch.Tensor,
+    ram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_bytes: torch.Tensor,
+    rate_w1_bytes: torch.Tensor,
+    rate_atom_bytes: torch.Tensor,
+    w1_offsets_0: torch.Tensor,
+    w2_offsets_0: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    wave_idx: int,
+    wave_cap: int,
+    cache_dir: str,
+    w1_offsets_1: torch.Tensor | None = None,
+    w2_offsets_1: torch.Tensor | None = None,
+    wave_n_cmds: torch.Tensor | None = None,
+    atoms_per_expert: int = 0,
+) -> None:
+    del order_dep
+    v_ncmds, r_ncmds, inf_ncmds, _rinf_ncmds, _r_fmt, _v_unpk, comp_expected = _canonical_state_reads(state_reads)
+    _kernel_mod(cache_dir).tiered_moe_bvt33_tiled_wave_prepare(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3],
+        state_reads[4], state_reads[5],
+        state_reads[12], state_reads[13], state_reads[14], state_reads[15], state_reads[16],
+        state_reads[17], state_reads[18], state_reads[19], state_reads[20],
+        route_ids, route_weights, num_valid_tokens,
+        out_wave_ids, out_wave_weights,
+        active_flag, active_count, active_reads[0], active_reads[1],
+        cold_experts, cold_count,
+        wave_slots, wave_comp, wave_cookies, wave_rslots,
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
+        rate_w1_bytes, rate_atom_bytes,
+        w1_offsets_0, w2_offsets_0,
+        layer, num_experts, wave_idx, wave_cap,
+        w1_offsets_1, w2_offsets_1,
+        v_ncmds, r_ncmds, inf_ncmds, wave_n_cmds,
+        atoms_per_expert, comp_expected,
+    )
+
+
+@_op_bvt33_tiled_wave_prepare.register_fake
+def _fake_bvt33_tiled_wave_prepare(
+    dir_meta, state_reads, order_dep, route_ids, route_weights, num_valid_tokens,
+    out_wave_ids, out_wave_weights, active_flag, active_count, active_reads,
+    cold_experts, cold_count, wave_slots, wave_comp, wave_cookies, wave_rslots,
+    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
+    rate_w1_bytes, rate_atom_bytes, w1_offsets_0, w2_offsets_0,
+    layer, num_experts, wave_idx, wave_cap, cache_dir,
+    w1_offsets_1=None, w2_offsets_1=None, wave_n_cmds=None, atoms_per_expert=0,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::bvt33_external_moe_run",
+    mutates_args=("output", "scratch"),
+)
+def _op_bvt33_external_moe_run(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    order_deps: list[torch.Tensor],
+    handle: int,
+    accumulate_output: bool,
+    skip_negative_offsets: bool,
+) -> None:
+    del order_deps
+    rt = _BVT33_RUNTIMES[int(handle)]
+    if scratch.numel() > 0:
+        eff_scratch = scratch
+    else:
+        nbytes = int(rt.scratch_specs(x.device, max(1, int(x.shape[0])))[0].nbytes)
+        eff_scratch = torch.empty((nbytes,), dtype=torch.uint8, device=x.device)
+    rt(
+        x,
+        topk_weights,
+        topk_ids,
+        output=output,
+        scratch=eff_scratch,
+        accumulate_output=bool(accumulate_output),
+        skip_negative_offsets=bool(skip_negative_offsets),
+    )
+
+
+@_op_bvt33_external_moe_run.register_fake
+def _fake_bvt33_external_moe_run(
+    x,
+    topk_weights,
+    topk_ids,
+    output,
+    scratch,
+    order_deps,
+    handle,
+    accumulate_output,
+    skip_negative_offsets,
+) -> None:
     pass
 
 
