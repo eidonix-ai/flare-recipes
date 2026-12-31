@@ -4352,15 +4352,14 @@ class TieredExpertExtentPacker:
             )
         reordered_w1 = torch.cat(w1_parts, dim=0) if w1_parts else torch.empty((0,), dtype=torch.uint8)
         reordered_w2 = torch.cat(w2_parts, dim=0) if w2_parts else torch.empty((0,), dtype=torch.uint8)
-        bvt_rt.w1_codes.copy_(reordered_w1.to(device=bvt_rt.w1_codes.device))
-        bvt_rt.w2_codes.copy_(reordered_w2.to(device=bvt_rt.w2_codes.device))
-        bvt_rt.w1_expert_offsets.copy_(
-            torch.tensor(new_w1_off, dtype=torch.int64, device=bvt_rt.w1_expert_offsets.device)
-        )
-        bvt_rt.w2_expert_offsets.copy_(
-            torch.tensor(new_w2_off, dtype=torch.int64, device=bvt_rt.w2_expert_offsets.device)
-        )
+        # Direct H2D copy avoids allocating ~2.1 GiB GPU temporaries in PyTorch caching allocator on tight 96 GiB TP=2 ranks.
+        bvt_rt.w1_codes.copy_(reordered_w1)
+        bvt_rt.w2_codes.copy_(reordered_w2)
+        bvt_rt.w1_expert_offsets.copy_(torch.tensor(new_w1_off, dtype=torch.int64))
+        bvt_rt.w2_expert_offsets.copy_(torch.tensor(new_w2_off, dtype=torch.int64))
         del w1_parts, w2_parts, reordered_w1, reordered_w2
+        if bvt_rt.w1_codes.is_cuda:
+            torch.cuda.empty_cache()
 
         if self._canonical_bvt33_mode:
             atom_id = self.config.rank
