@@ -47,18 +47,34 @@ def test_bvt33_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) ->
     )
     expert_rate_all = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int32, device=dev)
 
-    # Active set: 4 experts — 2 ready VRAM hits (wait_epoch==0) and 2 cold misses (wait_epoch>0).
+    import struct
+    from ignition.components import async_transfer
+
+    # Active set: 4 experts — 2 ready VRAM hits (wait_comp_slot==-1) and 2 cold misses (comp slots 1, 2).
     active_count = torch.tensor([4], dtype=torch.int32, device=dev)
     active_expert_ids = torch.tensor([0, 2, 5, 7], dtype=torch.int32, device=dev)
     gather_src_slots = torch.tensor([1, 4, 6, 9], dtype=torch.int32, device=dev)
-    wait_epochs = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=dev)
+    wait_epochs = torch.tensor([-1, 1, -1, 2], dtype=torch.int32, device=dev)
     wait_cookies = torch.tensor([0, 10, 0, 11], dtype=torch.int64, device=dev)
 
-    dir_meta = torch.zeros((64,), dtype=torch.int32, device=dev)
-    control = torch.zeros((256,), dtype=torch.uint8, device=dev)
-    dev_comp = torch.zeros((64,), dtype=torch.uint64, device=dev)
-    # Mark DMA completions already finished so wait_and_bind completes immediately without host pump.
-    dev_comp[1] = 1
+    dir_meta = torch.zeros((64,), dtype=torch.int64, device=dev)
+    dir_meta[0] = 1
+    control_cpu = torch.zeros((256,), dtype=torch.uint8)
+    struct.pack_into(
+        "<IIIII",
+        control_cpu.numpy(),
+        0,
+        async_transfer.ABI_VERSION,
+        async_transfer.FLAG_DEVICE_COMPLETIONS,
+        16,
+        64,
+        16,
+    )
+    control = control_cpu.to(dev)
+    dev_comp = torch.zeros((64,), dtype=torch.int64, device=dev)
+    # Mark DMA completions already finished (>= wait_cookies) so wait_and_bind completes without host pump.
+    dev_comp[1] = 10
+    dev_comp[2] = 11
     vram_slot = torch.full((E,), -1, dtype=torch.int32, device=dev)
     vram_slot[0] = 1
     vram_slot[2] = 4
