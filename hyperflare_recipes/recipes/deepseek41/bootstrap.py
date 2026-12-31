@@ -998,10 +998,6 @@ class PreparationConfig(BasePreparationConfig):
         if self.bvt_tp_degree is not None or self.bvt_manifest_sha256 is not None:
             if self.sm103 is not None:
                 raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
-            if self.tiered_moe_offload.uses_shared_extents:
-                raise ValueError(
-                    "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
-                )
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 BVT checkpoints do not support TrellisMX sidecars")
         has_trellismx_sidecar = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
@@ -1009,7 +1005,11 @@ class PreparationConfig(BasePreparationConfig):
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (int(self.bvt_tp_degree),) if self.bvt_tp_degree is not None
+                (
+                    tuple(w for w in (1, 2, 3, 4, 6) if int(self.bvt_tp_degree) % w == 0)
+                    if self.tiered_moe_offload.enabled
+                    else (int(self.bvt_tp_degree),)
+                ) if self.bvt_tp_degree is not None
                 else (
                     (1, 2, 3, 6) if self.is_exl3
                     else (
@@ -2861,6 +2861,7 @@ def _resolve_resident_canonical_offload_params(
     device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
     is_exl3: bool = False,
     is_bvt: bool = False,
+    bvt_source: object | None = None,
     tuning_replica: object | None = None,
 ) -> TieredMoeOffloadParameters:
     """Enable canonical LCM MXFP4 atom sharing under ignition's ``lcm_atom_dir`` for pure-resident multi-TP exports.
@@ -2877,6 +2878,7 @@ def _resolve_resident_canonical_offload_params(
         or is_exl3
         or is_bvt
         or tmx_source is not None
+        or bvt_source is not None
         or lcm_shards is None
         or int(lcm_shards) <= 1
         or lcm_atom_dir is None
@@ -3470,6 +3472,7 @@ def _prepare_rank_impl(
     bvt_manifest_sha256 = config.bvt_manifest_sha256
     bvt_source = None
     tmx_source = None
+    bvt_source = None
     dfly_identity = None
     offload_params = config.tiered_moe_offload
 
@@ -3567,13 +3570,17 @@ def _prepare_rank_impl(
                 )
             _preflight_exl3_engram_tables(metadata_path, manifest)
         else:
-            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+            from hyperflare_recipes.components.bvt_moe import (
+                detect_bvt_checkpoint,
+                scan_bvt_rate_classes,
+            )
             from .config import TEXT_GEOMETRY
 
             bvt_source = detect_bvt_checkpoint(
                 manifest.snapshot,
                 expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
                 world_size=shard.world_size,
+                allow_multi_atom=bool(config.tiered_moe_offload.enabled),
             )
             if bvt_source is not None:
                 if bvt_manifest_sha256 is None:
@@ -3581,10 +3588,6 @@ def _prepare_rank_impl(
                 if is_sm103(device):
                     raise ValueError(
                         "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
-                    )
-                if config.tiered_moe_offload.uses_shared_extents:
-                    raise ValueError(
-                        "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
                     )
         is_bvt = bvt_source is not None or config.bvt_tp_degree is not None or bvt_manifest_sha256 is not None
         tmx_source = (
@@ -3615,7 +3618,7 @@ def _prepare_rank_impl(
                 error_cls=ValueError,
             )
         model_tag = trellismx_predictor_model_tag(tmx_source)
-        if tmx_source is not None and offload_params.enabled:
+        if (tmx_source is not None or bvt_source is not None) and offload_params.enabled:
             offload_params = replace(
                 offload_params,
                 default_predictor_model=model_tag,
@@ -3632,8 +3635,26 @@ def _prepare_rank_impl(
                 device_capability=lambda: torch.cuda.get_device_capability(device),
                 is_exl3=is_exl3,
                 is_bvt=is_bvt,
+                bvt_source=bvt_source,
                 tuning_replica=config.tuning_replica,
             )
+        bvt_rate_classes = (
+            scan_bvt_rate_classes(bvt_source)
+            if (bvt_source is not None and offload_params.uses_shared_extents)
+            else None
+        )
+        tiered_lcm_shards = lcm_shards
+        if (
+            bvt_source is not None
+            and tiered_lcm_shards is None
+            and (shard.world_size < int(bvt_source.tp_degree) or offload_params.uses_shared_extents)
+        ):
+            tiered_lcm_shards = int(bvt_source.tp_degree)
+        checkpoint_salt = (
+            tmx_source.manifest_sha256
+            if tmx_source is not None
+            else (bvt_source.manifest_sha256 if bvt_source is not None else None)
+        )
         tiered = TieredMoeAttachment.configure(
             offload_params,
             model_tag=model_tag,
@@ -3645,8 +3666,8 @@ def _prepare_rank_impl(
             kernel_cache=config.kernel_cache,
             manifest=manifest,
             group=group,
-            checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
-            external_experts=tmx_source is not None,
+            checkpoint_key_salt=checkpoint_salt,
+            external_experts=(tmx_source is not None or bvt_source is not None),
             s_active_decode=128,
             s_active_prefill=128,
             router_score_mode="sqrtsoftplus",
@@ -3654,7 +3675,8 @@ def _prepare_rank_impl(
             k_nvme=4,
             rank=shard.rank,
             world_size=shard.world_size,
-            lcm_shards=lcm_shards,
+            lcm_shards=tiered_lcm_shards,
+            bvt_rate_classes=bvt_rate_classes,
         )
         if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
             progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
@@ -4118,7 +4140,7 @@ def _prepare_rank_impl(
             offload_enabled=tiered.enabled,
             share_expert_slabs=tiered.shares_resident_slabs,
             lcm_shards=lcm_shards,
-            trellismx=(tmx_source is not None or config.bvt_tp_degree is not None),
+            trellismx=(tmx_source is not None or bvt_source is not None or config.bvt_tp_degree is not None),
         )
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
@@ -4688,7 +4710,8 @@ def _prepare_rank_impl(
             torch.cuda.empty_cache()
 
         is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
-            config.bvt_tp_degree is not None and not config.tiered_moe_offload.enabled
+            (bvt_source is not None or config.bvt_tp_degree is not None)
+            and not config.tiered_moe_offload.enabled
         )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
