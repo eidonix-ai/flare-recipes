@@ -618,6 +618,24 @@ def test_inspect_persistent_decode_layer_fail_closed_guards(monkeypatch):
     )
     assert real_inspect_tmx(object(), tokens=4, hidden_size=5120, top_k=6, device=torch.device("cuda:0")) is None
 
+    # BVT v3.3 HYB-E4M3 (bvt_pair_e4m3_v1) native persistent decode routing.
+    fake_bvt33_att = SimpleNamespace(
+        runtime=SimpleNamespace(
+            apply_h128_in=True,
+            w2_output_h512_fused=False,
+            regime1_max_m=1024,
+        ),
+        contract=SimpleNamespace(
+            top_k=6, hidden_size=5120, intermediate_size=1152, num_experts=32, device=torch.device("cuda:0")
+        ),
+        program_spec=lambda: SimpleNamespace(is_bvt33_pair8k=True, is_bvt32=True),
+    )
+    monkeypatch.setattr(
+        _tmx_p8_mod, "trellismx_p8_attachment", lambda _e: SimpleNamespace(require_live=lambda: fake_bvt33_att)
+    )
+    got = real_inspect_tmx(object(), tokens=16, hidden_size=5120, top_k=6, device=torch.device("cuda:0"))
+    assert got is not None and got[0] == "bvt32_h128" and got[2] is True and got[4] is fake_bvt33_att
+
     # Below-floor rejection on TrellisMX P8 -> fails closed.
     monkeypatch.setattr(
         pd_mod, "_inspect_trellismx_p8", lambda *_a, **_kw: ("rp2", 64, True, object(), fake_tmx_att)

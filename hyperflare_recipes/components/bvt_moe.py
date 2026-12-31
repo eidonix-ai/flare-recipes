@@ -345,6 +345,7 @@ def load_bvt_pair8k_layer(
         "w2_row_scales": torch.float16,
     }
     staged_tensors: dict[str, torch.Tensor] = {}
+    persisted_ptrs: set[int] = set()
     with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
         for raw_k, hf_k in entry.key_mapping.items():
             t_cpu = fh.get_tensor(hf_k)
@@ -356,6 +357,7 @@ def load_bvt_pair8k_layer(
                 pt.copy_(t_cpu)
                 record_numeric_tensor(pt)
                 staged_tensors[raw_k] = pt
+                persisted_ptrs.add(int(pt.data_ptr()))
                 del t_cpu
             else:
                 staged_tensors[raw_k] = t_cpu
@@ -408,10 +410,10 @@ def load_bvt_pair8k_layer(
 
         # Persist remaining small runtime tensors (LUT + boundary vectors) into CoreStorage.
         for attr in runtime.persistent_tensors:
-            if attr in _PERSISTENT_SHARD_DTYPES and torch.device(device).type == "cuda":
-                continue
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                if int(old_t.data_ptr()) in persisted_ptrs:
+                    continue
                 pt = persistent_copy(old_t)
                 record_numeric_tensor(pt)
                 setattr(runtime, attr, pt)
