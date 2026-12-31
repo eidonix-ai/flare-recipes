@@ -1201,10 +1201,15 @@ class TieredMoeRuntime:
         if max_ram == 0:
             if self.is_varrate:
                 assert isinstance(self.layout, (TrellisSlabLayout, Bvt33SlabLayout))
-                max_ram = self.layout.total_model_bytes
+                # Round up to 2 MiB hugepage boundary so host pool pinning (which aligns down to 2 MiB)
+                # never falls short of total_model_bytes and disables the 100%-RAM backing tier.
+                align_2m = 2 << 20
+                max_ram = ((int(self.layout.total_model_bytes) + align_2m - 1) // align_2m) * align_2m
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
-                max_ram = self.config.num_layers * self.config.num_experts * self.layout.slab_bytes
+                align_2m = 2 << 20
+                raw_ram = self.config.num_layers * self.config.num_experts * self.layout.slab_bytes
+                max_ram = ((int(raw_ram) + align_2m - 1) // align_2m) * align_2m
         extra: dict[str, Any] = {}
         if self.seg_names:
             extra["extent_segment_names"] = self.seg_names
