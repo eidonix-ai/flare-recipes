@@ -1047,3 +1047,293 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
             local_intermediate_size=4,
             global_intermediate_size=4,
         )
+
+
+def test_load_bvt_pair8k_runtime_view_alias_dedup_impl_persist_and_null_clamp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify runtime persistent-view skipping, aliased transient dedup, impl transient persistence, and null clamp_scale."""
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    import sys
+    from types import ModuleType
+
+    import torch
+    from safetensors.torch import save_file
+
+    import hyperflare_recipes.components.bvt_moe as bvt_moe_mod
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    root = tmp_path / "bvt_alias_dedup"
+    root.mkdir()
+    shard_name = "bvt_layer_00_r0.safetensors"
+    prefix = "model.layers.0.mlp.experts"
+    shard_tensors = {
+        f"{prefix}.w1_codes": torch.arange(16, dtype=torch.uint8),
+        f"{prefix}.w1_expert_offsets": torch.tensor([0, 8], dtype=torch.int64),
+        f"{prefix}.w1_expert_rates": torch.tensor([3, 3], dtype=torch.uint8),
+        f"{prefix}.w1_row_scales": torch.ones((2, 8), dtype=torch.float16),
+        f"{prefix}.w2_codes": torch.arange(16, 32, dtype=torch.uint8),
+        f"{prefix}.w2_expert_offsets": torch.tensor([0, 8], dtype=torch.int64),
+        f"{prefix}.w2_expert_rates": torch.tensor([3, 3], dtype=torch.uint8),
+        f"{prefix}.w2_row_scales": torch.full((2, 8), 2.0, dtype=torch.float16),
+        f"{prefix}.codebook_lut_u16": torch.zeros((8,), dtype=torch.uint16),
+    }
+    save_file(shard_tensors, str(root / shard_name))
+    (root / "config.json").write_text(
+        json.dumps({
+            "quantization_config": {
+                "quant_method": "bvt",
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "tp_degree": 1,
+                "bvt_manifest": "bvt_manifest.json",
+            }
+        }),
+        encoding="utf-8",
+    )
+    (root / "bvt_manifest.json").write_text(
+        json.dumps({
+            "codec_contract": "bvt_pair_e4m3_v1",
+            "tp_degree": 1,
+            "shards": [
+                {
+                    "layer": 0,
+                    "rank": 0,
+                    "file": shard_name,
+                    "key_mapping": {
+                        k: f"{prefix}.{k}"
+                        for k in (
+                            "w1_codes",
+                            "w1_expert_offsets",
+                            "w1_expert_rates",
+                            "w1_row_scales",
+                            "w2_codes",
+                            "w2_expert_offsets",
+                            "w2_expert_rates",
+                            "w2_row_scales",
+                            "codebook_lut_u16",
+                        )
+                    },
+                    "meta": {
+                        "num_experts": 2,
+                        "hidden_in": 8,
+                        "intermediate": 4,
+                        "clamp_scale": None,
+                    },
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    src = detect_bvt_checkpoint(root, expected_layers=(0,), world_size=1)
+    assert src is not None
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _as_fake_cuda(t: torch.Tensor) -> _FakeCudaTensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    persisted_copies: list[torch.Tensor] = []
+
+    def _fake_persistent_empty(shape, dtype, _device):
+        return _as_fake_cuda(torch.empty(shape, dtype=dtype))
+
+    def _fake_persistent_copy(t: torch.Tensor):
+        out = _as_fake_cuda(t.detach().clone())
+        persisted_copies.append(out)
+        return out
+
+    monkeypatch.setattr(bvt_moe_mod, "persistent_empty", _fake_persistent_empty)
+    monkeypatch.setattr(bvt_moe_mod, "persistent_copy", _fake_persistent_copy)
+    monkeypatch.setattr(bvt_moe_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(bvt_moe_mod, "release_page_cache", lambda _p: None)
+    monkeypatch.setattr(packer_mod, "layer_transient_scope", lambda: nullcontext())
+
+    shared_transient_aux = _as_fake_cuda(torch.full((4,), 7, dtype=torch.uint8))
+    impl_only_transient_scale = _as_fake_cuda(torch.tensor([9.5], dtype=torch.float16))
+
+    class _FakeRuntime:
+        persistent_tensors = ("w1_codes", "w1_view_alias", "aux_a", "aux_b")
+
+        def __init__(self, tensors, meta, **kw):
+            self.w1_codes = tensors["w1_codes"]
+            # Distinct Python object viewing the pre-staged w1_codes persistent storage.
+            self.w1_view_alias = tensors["w1_codes"].view(torch.int16)
+            # Two runtime attributes aliasing the exact same newly allocated transient tensor.
+            self.aux_a = shared_transient_aux
+            self.aux_b = shared_transient_aux
+            self.swiglu_limit = kw["swiglu_limit"]
+            self.meta = meta
+
+    @dataclass(frozen=True)
+    class _FakeRepVal:
+        w13: torch.Tensor
+
+    @dataclass(frozen=True)
+    class _FakeRep:
+        value: _FakeRepVal
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor
+        representation: _FakeRep
+
+    @dataclass(frozen=True)
+    class _FakePrepared:
+        runtime: _FakeRuntime
+        _impl: _FakeImpl
+
+    def _fake_prepare(runtime, _meta, **_kw):
+        w13_view = runtime.w1_codes.view(torch.int16)
+        rep = _FakeRep(value=_FakeRepVal(w13=w13_view))
+        # impl.w1_blockscale holds an ephemeral CUDA tensor absent from rep.value;
+        # _persist_bvt_prepared_fields must persist it rather than skipping it.
+        impl = _FakeImpl(
+            w1_fp4=w13_view,
+            w1_blockscale=impl_only_transient_scale,
+            representation=rep,
+        )
+        return _FakePrepared(runtime=runtime, _impl=impl)
+
+    fake_bvt33_rt_mod = ModuleType("b12x.moe._shared.p8.bvt33.runtime")
+    fake_bvt33_rt_mod.Bvt33Pair8kNativeTPMoE = _FakeRuntime
+    fake_tmx_p8_mod = ModuleType("b12x.moe.fused_moe.trellismx_p8")
+    fake_tmx_p8_mod.prepare_trellismx_bvt32_experts = _fake_prepare
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.p8.bvt33.runtime", fake_bvt33_rt_mod)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_tmx_p8_mod)
+
+    prepared = bvt_moe_mod.load_bvt_pair8k_layer(
+        src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cuda", 0),
+        num_experts=2,
+        top_k=1,
+        hidden_size=8,
+        local_intermediate_size=4,
+        global_intermediate_size=4,
+        default_swiglu_limit=10.0,
+    )
+    persisted_ids = {id(t) for t in persisted_copies}
+    # 1. clamp_scale: null fell back cleanly to default_swiglu_limit=10.0.
+    assert prepared.runtime.swiglu_limit == pytest.approx(10.0)
+    # 2. Runtime view over pre-staged w1_codes was NOT redundantly copied.
+    assert id(prepared.runtime.w1_view_alias) not in persisted_ids
+    assert (
+        prepared.runtime.w1_view_alias.untyped_storage().data_ptr()
+        == prepared.runtime.w1_codes.untyped_storage().data_ptr()
+    )
+    # 3. Aliased transient runtime attributes aux_a / aux_b shared ONE persistent copy.
+    assert id(prepared.runtime.aux_a) in persisted_ids
+    assert prepared.runtime.aux_a is prepared.runtime.aux_b
+    # 4. Ephemeral tensor placed solely on impl.w1_blockscale was persisted (not skipped).
+    assert id(prepared._impl.w1_blockscale) in persisted_ids
+    assert prepared._impl.w1_blockscale is not impl_only_transient_scale
+    assert len(persisted_copies) == 2
+
+
+def test_detect_bvt_checkpoint_expected_ranks_multihost_and_bootstrap_is_bvt(
+    tmp_path: Path,
+) -> None:
+    """Multi-host exports verify only local expected_ranks on disk while validating full manifest."""
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        PreparationConfig,
+        _declaration_scratch_pools,
+    )
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+
+    # Host 0 only stores rank 0 shard files; rank 1 shard file is absent locally.
+    host0 = tmp_path / "host0_rank0_only"
+    _write_fake_bvt_checkpoint(host0, layers=(0, 1), tp_degree=2, omit_file_for=(0, 1))
+    (host0 / "bvt_layer_01_r1.safetensors").unlink()
+
+    # Default expected_ranks=None still checks all ranks and fails closed.
+    with pytest.raises(FileNotFoundError, match="bvt_layer_00_r1.safetensors"):
+        detect_bvt_checkpoint(host0, expected_layers=(0, 1), world_size=2)
+
+    # Scoped expected_ranks=(0,) succeeds on host 0, while expected_ranks=(1,) fails closed.
+    src_r0 = detect_bvt_checkpoint(
+        host0, expected_layers=(0, 1), expected_ranks=(0,), world_size=2
+    )
+    assert src_r0 is not None
+    assert src_r0.ranks == (0, 1)
+    with pytest.raises(FileNotFoundError, match="bvt_layer_00_r1.safetensors"):
+        detect_bvt_checkpoint(
+            host0, expected_layers=(0, 1), expected_ranks=(1,), world_size=2
+        )
+    with pytest.raises(ValueError, match="outside manifest ranks"):
+        detect_bvt_checkpoint(
+            host0, expected_layers=(0, 1), expected_ranks=(2,), world_size=2
+        )
+
+    # Path confinement on peer rank entries is STILL enforced even when expected_ranks=(0,).
+    bad_peer = tmp_path / "bad_peer_path"
+    _write_fake_bvt_checkpoint(bad_peer, layers=(0,), tp_degree=2)
+    m_path = bad_peer / "bvt_manifest.json"
+    m_data = json.loads(m_path.read_text(encoding="utf-8"))
+    for sh in m_data["shards"]:
+        if sh["rank"] == 1:
+            sh["file"] = "../escape.safetensors"
+    m_path.write_text(json.dumps(m_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="must stay inside"):
+        detect_bvt_checkpoint(
+            bad_peer, expected_layers=(0,), expected_ranks=(0,), world_size=2
+        )
+
+    # DeepSeekWeightLoader.__init__ passes expected_ranks=(int(shard.rank),) so host 0 loads rank 0.
+    host0_full = tmp_path / "host0_40layers_rank0_only"
+    _write_fake_bvt_checkpoint(host0_full, layers=range(40), tp_degree=2)
+    for li in range(40):
+        (host0_full / f"bvt_layer_{li:02d}_r1.safetensors").unlink()
+    cfg_path = host0_full / "config.json"
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["model_type"] = "deepseek_v41"
+    cfg_data["architectures"] = ["DeepseekV41ForCausalLM"]
+    cfg_data["text_config"] = {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "swiglu_limit": 10.0,
+    }
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    manifest_stub = SimpleNamespace(snapshot=host0_full, metadata_path=host0_full)
+    loader = DeepSeekWeightLoader(
+        manifest_stub,
+        __import__("torch").device("cpu"),
+        shard=SimpleNamespace(rank=0, world_size=2),
+    )
+    assert loader._bvt_source is not None
+    assert loader._bvt_source.tp_degree == 2
+
+    # PreparationConfig with bvt_manifest_sha256 (without bvt_tp_degree) admits TP=2 via has_trellismx,
+    # and _declaration_scratch_pools skips TP=3 deferral for standalone BVT.
+    prep_cfg = PreparationConfig(
+        parameters=DeepSeek41Parameters(),
+        devices=(0, 1),
+        is_sm121=False,
+        bvt_manifest_sha256="a" * 64,
+    )
+    assert prep_cfg.bvt_manifest_sha256 == "a" * 64
+    pools, vis_pool = _declaration_scratch_pools(
+        SimpleNamespace(scratch_pool=lambda: object()),
+        world_size=3,
+        total_memory=96 << 30,
+        spans_hosts=False,
+        offload_params=DeepSeek41Parameters().tiered_moe_offload,
+        is_exl3=False,
+        tmx_source=None,
+        vision=True,
+        is_bvt=True,
+    )
+    assert pools == () and vis_pool is None

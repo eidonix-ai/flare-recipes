@@ -1314,9 +1314,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
         from .config import TEXT_GEOMETRY
 
+        bvt_expected_ranks = (0,) if (ranks is not None and len(set(ranks.hosts)) > 1) else None
         bvt_src = detect_bvt_checkpoint(
             snapshot,
             expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
+            expected_ranks=bvt_expected_ranks,
             world_size=plan.world_size,
         )
         if bvt_src is not None:
@@ -1464,6 +1466,7 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
         qcfg = raw_cfg.get("quantization_config")
         if isinstance(qcfg, dict) and qcfg.get("quant_method") == "bvt":
             is_local = Path(replacement.repository).is_absolute()
+            bvt_src = None
             try:
                 manifest_name = str(qcfg.get("bvt_manifest") or "bvt_manifest.json")
                 manifest_path = _checkpoint_file(metadata, manifest_name, label="manifest")
@@ -1492,20 +1495,20 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
                     bvt_tp = _parse_positive_tp_degree(
                         qcfg.get("tp_degree"), source_label=str(cfg_path)
                     )
-                    bvt_total_bytes = max(
-                        0,
-                        int(replacement.device_bytes)
-                        - max(
-                            0,
-                            int(replacement.device_bytes)
-                            - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
-                        ),
+                    bvt_total_bytes = min(
+                        int(replacement.device_bytes),
+                        RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
                     )
             except (ValueError, FileNotFoundError) as error:
                 raise UsageError(f"{metadata}: {error}") from error
+            base_device_bytes = (
+                RECIPE.checkpoints[0].device_bytes
+                if bvt_src is not None
+                else replacement.device_bytes
+            )
             non_moe_bytes = max(
                 0,
-                replacement.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
+                base_device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
             )
             device_bytes = bvt_total_bytes + non_moe_bytes
             base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
