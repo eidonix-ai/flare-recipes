@@ -935,13 +935,20 @@ def _persist_bvt_prepared_fields(
     prepared,
     *,
     staged_persistent_ids: set[int],
+    staged_persistent_storage_ptrs: set[int] | frozenset[int] = frozenset(),
 ) -> object:
-    """Persist any remaining CUDA tensors on ``prepared`` by object identity without scale aliasing."""
+    """Persist any remaining CUDA tensors on ``prepared`` by identity/storage without scale aliasing."""
     persisted: dict[int, torch.Tensor] = {}
 
     def _persist_tensor(t: torch.Tensor) -> torch.Tensor:
         tid = id(t)
         if tid in staged_persistent_ids:
+            return t
+        if (
+            staged_persistent_storage_ptrs
+            and t.numel() > 0
+            and int(t.untyped_storage().data_ptr()) in staged_persistent_storage_ptrs
+        ):
             return t
         cached = persisted.get(tid)
         if cached is not None:
@@ -978,10 +985,14 @@ def _persist_bvt_prepared_fields(
     impl_updates: dict[str, Any] = {}
     if dataclasses.is_dataclass(impl):
         for f in dataclasses.fields(impl):
-            if f.name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale", "representation"):
+            if f.name == "representation":
                 continue
             field_val = getattr(impl, f.name)
             if isinstance(field_val, torch.Tensor) and field_val.is_cuda:
+                if f.name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
+                    if id(field_val) in persisted:
+                        impl_updates[f.name] = persisted[id(field_val)]
+                    continue
                 impl_updates[f.name] = _persist_tensor(field_val)
     if rep_updated is not rep:
         impl_updates["representation"] = rep_updated
@@ -1511,6 +1522,7 @@ def load_bvt_pair8k_layer(
     _CASTABLE_SCALE_BANKS = frozenset({"w1_row_scales", "w2_row_scales"})
     staged_tensors: dict[str, torch.Tensor] = {}
     staged_persistent_ids: set[int] = set()
+    staged_persistent_storage_ptrs: set[int] = set()
     is_cuda = torch.device(device).type == "cuda"
 
     def _stage_tensor(raw_k: str, t_cpu: torch.Tensor) -> None:
@@ -1534,6 +1546,8 @@ def load_bvt_pair8k_layer(
                 record_numeric_tensor(pt)
                 staged_tensors[raw_k] = pt
                 staged_persistent_ids.add(id(pt))
+                if pt.numel() > 0:
+                    staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
             else:
                 staged_tensors[raw_k] = t_cpu
         else:
@@ -1854,6 +1868,8 @@ def load_bvt_pair8k_layer(
                     record_numeric_tensor(pt)
                     persisted_by_id[id(old_t)] = pt
                     staged_persistent_ids.add(id(pt))
+                    if pt.numel() > 0:
+                        staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
                 setattr(runtime, attr, pt)
                 del old_t
         staged_tensors.clear()
@@ -1865,7 +1881,9 @@ def load_bvt_pair8k_layer(
             global_intermediate_size=int(global_intermediate_size),
         )
         prepared = _persist_bvt_prepared_fields(
-            prepared, staged_persistent_ids=staged_persistent_ids
+            prepared,
+            staged_persistent_ids=staged_persistent_ids,
+            staged_persistent_storage_ptrs=staged_persistent_storage_ptrs,
         )
         gc.collect()
 

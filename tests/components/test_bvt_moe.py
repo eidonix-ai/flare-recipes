@@ -964,6 +964,8 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
 
     @dataclass(frozen=True)
     class _FakeRepVal:
+        w13: torch.Tensor
+        w2: torch.Tensor
         w13_global_scale: torch.Tensor
         w2_global_scale: torch.Tensor
 
@@ -974,6 +976,7 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
     @dataclass(frozen=True)
     class _FakeImpl:
         w1_fp4: torch.Tensor
+        w2_fp4: torch.Tensor
         a1_gscale: torch.Tensor
         a2_gscale: torch.Tensor
         w1_alphas: torch.Tensor
@@ -989,11 +992,23 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
     w2_s = _as_fake_cuda(torch.tensor([2.50], dtype=torch.float32))
     a1_s = _as_fake_cuda(torch.tensor([3.75], dtype=torch.float32))
     a2_s = _as_fake_cuda(torch.tensor([4.50], dtype=torch.float32))
+    ephemeral_w2_alias = _as_fake_cuda(torch.arange(4, dtype=torch.int16))
 
     def _fake_prepare(runtime, _meta, **_kw):
-        rep = _FakeRep(value=_FakeRepVal(w13_global_scale=w13_s, w2_global_scale=w2_s))
+        # w13 is a distinct-id dtype view over pre-staged persistent w1_codes storage;
+        # it must NOT be redundantly copied into CoreStorage.
+        w13_view = runtime.w1_codes.view(torch.int16)
+        rep = _FakeRep(
+            value=_FakeRepVal(
+                w13=w13_view,
+                w2=ephemeral_w2_alias,
+                w13_global_scale=w13_s,
+                w2_global_scale=w2_s,
+            )
+        )
         impl = _FakeImpl(
-            w1_fp4=runtime.w1_codes,
+            w1_fp4=w13_view,
+            w2_fp4=ephemeral_w2_alias,
             a1_gscale=a1_s,
             a2_gscale=a2_s,
             w1_alphas=w13_s,  # intentionally shares identity with w13_global_scale
@@ -1029,8 +1044,14 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
     assert id(prepared.runtime.pair8k_lut_u8) in persisted_ids
 
     # 2. Distinct global scales / alphas are preserved independently (no blind w13 aliasing),
-    #    while identical source objects (w1_alphas is w13_global_scale) share one copy.
+    #    identical source objects share one copy, persistent storage views (w13) are not re-copied,
+    #    and persisted ephemeral aliases (w2 -> impl.w2_fp4) remain synchronized.
     val_out = prepared._impl.representation.value
+    assert id(val_out.w13) not in persisted_ids
+    assert val_out.w13.untyped_storage().data_ptr() == prepared.runtime.w1_codes.untyped_storage().data_ptr()
+    assert prepared._impl.w1_fp4 is val_out.w13
+    assert id(val_out.w2) in persisted_ids
+    assert prepared._impl.w2_fp4 is val_out.w2
     assert val_out.w13_global_scale.item() == pytest.approx(1.25)
     assert val_out.w2_global_scale.item() == pytest.approx(2.50)
     assert prepared._impl.a1_gscale.item() == pytest.approx(3.75)
