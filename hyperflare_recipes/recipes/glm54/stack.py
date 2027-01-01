@@ -34,7 +34,12 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import warmup_triton
 
 from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
-from .dcp import build_dcp_chunk_swa_slots_op, build_dcp_swa_indices
+from .dcp import (
+    build_dcp_chunk_swa_slots_op,
+    build_dcp_swa_indices,
+    gather_current_latents_op,
+    scatter_current_latents_op,
+)
 from .decoder import (
     DEFAULT_DENSE_INTERMEDIATE_SIZE,
     LayerScratch,
@@ -1484,6 +1489,7 @@ class PreparedGlm54Stack:
         token_scale: torch.Tensor | None,
         linear_latent_slab: torch.Tensor | None = None,
         recon_end_sp: torch.Tensor | None = None,
+        cycle0_current_latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._functional:
             raise RuntimeError(
@@ -1560,6 +1566,13 @@ class PreparedGlm54Stack:
                     linear_latent_slab,
                     dependencies=(hidden,),
                 )
+                if cycle0_current_latents is not None:
+                    scatter_current_latents_op(
+                        cycle0_current_latents[offset],
+                        indexed.positions,
+                        layer_linear_latent,
+                        [layer_linear_latent],
+                    )
             hidden, _, _ = cycle1_layer(
                 hidden,
                 indexed,
@@ -1610,6 +1623,8 @@ class PreparedGlm54Stack:
         linear_index_slab: torch.Tensor | None = None,
         linear_index_raw: torch.Tensor | None = None,
         recon_end_sp: torch.Tensor | None = None,
+        save_cycle0_latents: torch.Tensor | None = None,
+        restore_cycle0_latents: torch.Tensor | None = None,
         chunk_swa_cache: torch.Tensor | None = None,
         chunk_swa_slots_a: torch.Tensor | None = None,
         chunk_swa_slots_b: torch.Tensor | None = None,
@@ -1631,6 +1646,7 @@ class PreparedGlm54Stack:
         """Run a contiguous layer segment with 2-microbatch ping-pong compute/comm overlap."""
         recorded_a: list[tuple[torch.Tensor, torch.Tensor]] = []
         recorded_b: list[tuple[torch.Tensor, torch.Tensor]] = []
+        next_norm_a: torch.Tensor | None = None
         pending_res_a: tuple[torch.Tensor, torch.Tensor] | None = None
         pending_prev_b = None
 
@@ -1643,7 +1659,10 @@ class PreparedGlm54Stack:
                 and layer.cr_mlp_0 is not None
                 and layer.cr_mlp_1 is not None
             )
-            if pending_res_a is not None:
+            if next_norm_a is not None:
+                norm_a = next_norm_a
+                next_norm_a = None
+            elif pending_res_a is not None:
                 res_a_prev, mlp_out_a_prev = pending_res_a
                 h_a, norm_a = fused_add_rms_norm(
                     res_a_prev,
@@ -1689,6 +1708,13 @@ class PreparedGlm54Stack:
                     linear_latent_slab,
                     dependencies=(norm_a,),
                 )
+                if restore_cycle0_latents is not None and c1_offset is not None:
+                    scatter_current_latents_op(
+                        restore_cycle0_latents[c1_offset],
+                        indexed.positions,
+                        lin_lat,
+                        [lin_lat],
+                    )
                 if (
                     c1_offset is None
                     and layer_state.index is not None
@@ -1727,17 +1753,26 @@ class PreparedGlm54Stack:
                 linear_index_cache=lin_idx,
             )
 
-            # Join previous layer's MLP_AR(B) and produce norm_b.
+            # Join previous layer's MLP_AR(B) and produce (h_b, norm_b).
             if pending_prev_b is not None:
-                prev_cr_mlp_1, pending_mlp_b, res_b_prev = pending_prev_b
-                mlp_out_b_prev = prev_cr_mlp_1.finish(pending_mlp_b, attn_a)
-                h_b, norm_b = fused_add_rms_norm(
-                    res_b_prev,
-                    mlp_out_b_prev,
-                    layer.input_layernorm_weight,
-                    layer.eps,
-                )
-                attn_a_deps = (mlp_out_b_prev,)
+                prev_cr_mlp_1, pending_mlp_b, prev_b_fused = pending_prev_b
+                if prev_b_fused:
+                    h_b, norm_b = prev_cr_mlp_1.finish_add_rms_norm(
+                        pending_mlp_b,
+                        attn_a,
+                        fallback_fn=fused_add_rms_norm,
+                    )
+                    attn_a_deps = (h_b, norm_b)
+                else:
+                    res_b_prev, mlp_pending = pending_mlp_b
+                    mlp_out_b_prev = prev_cr_mlp_1.finish(mlp_pending, attn_a)
+                    h_b, norm_b = fused_add_rms_norm(
+                        res_b_prev,
+                        mlp_out_b_prev,
+                        layer.input_layernorm_weight,
+                        layer.eps,
+                    )
+                    attn_a_deps = (mlp_out_b_prev,)
                 pending_prev_b = None
             else:
                 norm_b = torch.empty_like(h_b)
@@ -1750,12 +1785,9 @@ class PreparedGlm54Stack:
                 )
                 attn_a_deps = ()
 
-            # 2. Overlap Attn_AR(A) on aux stream with Attn(B) on compute stream.
-            # When this is the final layer of a non-sampling/non-feedback prefill graph,
-            # skip launching tail AllReduces and MLP so no unjoined auxiliary stream work
-            # can be orphaned by Inductor dead-code elimination after KV cache writes.
+            # 2. Overlap Attn_AR(A) (+ fused post_attention_layernorm) on aux stream with Attn(B).
             if is_last_no_tail:
-                layer.attention(
+                attn_b_last, _, _ = layer.attention(
                     norm_b,
                     meta_b,
                     prev_topk_indices=prev_topk_b,
@@ -1767,6 +1799,13 @@ class PreparedGlm54Stack:
                     linear_latent_cache=lin_lat,
                     linear_index_cache=lin_idx,
                 )
+                if save_cycle0_latents is not None and lin_lat is not None:
+                    gather_current_latents_op(
+                        lin_lat,
+                        indexed.positions,
+                        save_cycle0_latents[spec_idx],
+                        [attn_b_last],
+                    )
                 if ring_cache is not None and chunk_swa_cache is not None:
                     _commit_swa_ring_op(
                         chunk_swa_cache,
@@ -1779,8 +1818,12 @@ class PreparedGlm54Stack:
                     )
                 break
 
-            pending_attn_a = layer.cr_attn_0.start(
+            pending_attn_a = layer.cr_attn_0.start_add_rms_norm(
                 attn_a,
+                h_a,
+                layer.post_attention_layernorm_weight,
+                layer.post_eps,
+                round_before_weight=True,
                 dependencies=attn_a_deps,
                 own_source=True,
                 anchors=(norm_b,),
@@ -1797,6 +1840,13 @@ class PreparedGlm54Stack:
                 linear_latent_cache=lin_lat,
                 linear_index_cache=lin_idx,
             )
+            if save_cycle0_latents is not None and lin_lat is not None:
+                gather_current_latents_op(
+                    lin_lat,
+                    indexed.positions,
+                    save_cycle0_latents[spec_idx],
+                    [attn_b],
+                )
             if ring_cache is not None and chunk_swa_cache is not None:
                 _commit_swa_ring_op(
                     chunk_swa_cache,
@@ -1821,55 +1871,89 @@ class PreparedGlm54Stack:
                     recorded_a.append((topk_a, len_a))
                     recorded_b.append((topk_b, len_b))
 
-            # 3. Join Attn_AR(A), fuse residual+norm, overlap Attn_AR(B) with MLP(A).
-            attn_out_a = layer.cr_attn_0.finish(pending_attn_a, attn_b)
-            res_a, norm_mlp_a = fused_add_rms_norm(
-                h_a,
-                attn_out_a,
+            # 3. Join Attn_AR(A)+norm, overlap Attn_AR(B)+norm with MLP(A).
+            res_a, norm_mlp_a = layer.cr_attn_0.finish_add_rms_norm(
+                pending_attn_a,
+                attn_b,
+                fallback_fn=fused_add_rms_norm,
+            )
+            pending_attn_b = layer.cr_attn_1.start_add_rms_norm(
+                attn_b,
+                h_b,
                 layer.post_attention_layernorm_weight,
                 layer.post_eps,
-            )
-            pending_attn_b = layer.cr_attn_1.start(
-                attn_b,
-                dependencies=(attn_out_a,),
+                round_before_weight=True,
+                dependencies=(res_a, norm_mlp_a),
                 own_source=True,
                 anchors=(norm_mlp_a,),
             )
             mlp_a = layer.run_mlp_partial(norm_mlp_a, num_valid_tokens=meta_a.num_tokens)
 
-            # 4. Join Attn_AR(B), fuse residual+norm, overlap MLP_AR(A) with MLP(B).
-            attn_out_b = layer.cr_attn_1.finish(pending_attn_b, mlp_a)
-            res_b, norm_mlp_b = fused_add_rms_norm(
-                h_b,
-                attn_out_b,
-                layer.post_attention_layernorm_weight,
-                layer.post_eps,
-            )
-            pending_mlp_a = layer.cr_mlp_0.start(
+            # 4. Join Attn_AR(B)+norm, overlap MLP_AR(A) (+ next input_layernorm when available) with MLP(B).
+            res_b, norm_mlp_b = layer.cr_attn_1.finish_add_rms_norm(
+                pending_attn_b,
                 mlp_a,
-                dependencies=(attn_out_b,),
-                own_source=True,
-                anchors=(norm_mlp_b,),
+                fallback_fn=fused_add_rms_norm,
             )
-            mlp_b = layer.run_mlp_partial(norm_mlp_b, num_valid_tokens=meta_b.num_tokens)
+            if spec_idx < last_pos:
+                next_layer = layer_specs[spec_idx + 1][0]
+                pending_mlp_a = layer.cr_mlp_0.start_add_rms_norm(
+                    mlp_a,
+                    res_a,
+                    next_layer.input_layernorm_weight,
+                    next_layer.eps,
+                    round_before_weight=True,
+                    dependencies=(res_b, norm_mlp_b),
+                    own_source=True,
+                    anchors=(norm_mlp_b,),
+                )
+                mlp_b = layer.run_mlp_partial(norm_mlp_b, num_valid_tokens=meta_b.num_tokens)
 
-            # 5. Join MLP_AR(A) and start MLP_AR(B) to overlap with next layer's Attn(A).
-            mlp_out_a = layer.cr_mlp_0.finish(pending_mlp_a, mlp_b)
-            pending_mlp_b = layer.cr_mlp_1.start(
-                mlp_b,
-                dependencies=(mlp_out_a,),
-                own_source=True,
-                anchors=(res_a,),
-            )
-            pending_res_a = (res_a, mlp_out_a)
-            pending_prev_b = (layer.cr_mlp_1, pending_mlp_b, res_b)
+                # 5. Join MLP_AR(A)+next_norm and start MLP_AR(B)+next_norm to overlap with next Attn(A).
+                h_a, next_norm_a = layer.cr_mlp_0.finish_add_rms_norm(
+                    pending_mlp_a,
+                    mlp_b,
+                    fallback_fn=fused_add_rms_norm,
+                )
+                pending_mlp_b = layer.cr_mlp_1.start_add_rms_norm(
+                    mlp_b,
+                    res_b,
+                    next_layer.input_layernorm_weight,
+                    next_layer.eps,
+                    round_before_weight=True,
+                    dependencies=(h_a, next_norm_a),
+                    own_source=True,
+                    anchors=(next_norm_a,),
+                )
+                pending_prev_b = (layer.cr_mlp_1, pending_mlp_b, True)
+            else:
+                pending_mlp_a = layer.cr_mlp_0.start(
+                    mlp_a,
+                    dependencies=(res_b, norm_mlp_b),
+                    own_source=True,
+                    anchors=(norm_mlp_b,),
+                )
+                mlp_b = layer.run_mlp_partial(norm_mlp_b, num_valid_tokens=meta_b.num_tokens)
+
+                # 5. Final layer of segment: join MLP_AR(A) and start MLP_AR(B) without next input_layernorm.
+                mlp_out_a = layer.cr_mlp_0.finish(pending_mlp_a, mlp_b)
+                pending_mlp_b = layer.cr_mlp_1.start(
+                    mlp_b,
+                    dependencies=(mlp_out_a,),
+                    own_source=True,
+                    anchors=(res_a,),
+                )
+                pending_res_a = (res_a, mlp_out_a)
+                pending_prev_b = (layer.cr_mlp_1, (res_b, pending_mlp_b), False)
 
         if pending_res_a is not None:
             res_a_prev, mlp_out_a_prev = pending_res_a
             h_a = res_a_prev + mlp_out_a_prev
         if pending_prev_b is not None:
-            prev_cr_mlp_1, pending_mlp_b, res_b_prev = pending_prev_b
-            mlp_out_b_prev = prev_cr_mlp_1.finish(pending_mlp_b, h_a)
+            prev_cr_mlp_1, pending_mlp_b, prev_b_fused = pending_prev_b
+            assert not prev_b_fused
+            res_b_prev, mlp_pending = pending_mlp_b
+            mlp_out_b_prev = prev_cr_mlp_1.finish(mlp_pending, h_a)
             h_b = res_b_prev + mlp_out_b_prev
 
         return h_a, h_b, topk_a, len_a, topk_b, len_b, recorded_a, recorded_b
@@ -1884,7 +1968,7 @@ class PreparedGlm54Stack:
         linear_index_slab: torch.Tensor | None,
         linear_index_raw: torch.Tensor | None,
         recon_end_sp: torch.Tensor | None,
-        full_end_sp: torch.Tensor | None,
+        cycle0_current_latents: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Execute all 106 virtual GLM-5.4 layers with 2-microbatch ping-pong overlap."""
         half = self.half_tokens
@@ -1932,6 +2016,7 @@ class PreparedGlm54Stack:
                 linear_index_slab=linear_index_slab,
                 linear_index_raw=linear_index_raw,
                 recon_end_sp=recon_end_sp,
+                save_cycle0_latents=cycle0_current_latents,
             )
         )
         h_a = self.loop_gates[0].apply_residual(cycle0_in_a, h_a, beta0_a)
@@ -1998,7 +2083,8 @@ class PreparedGlm54Stack:
             first_cycle_topk_b=first_cycle_topk_b,
             dcp_prefill=dcp_prefill,
             linear_latent_slab=linear_latent_slab,
-            recon_end_sp=full_end_sp,
+            recon_end_sp=recon_end_sp,
+            restore_cycle0_latents=cycle0_current_latents,
             chunk_swa_cache=chunk_swa_cache,
             chunk_swa_slots_a=chunk_swa_slots_a,
             chunk_swa_slots_b=chunk_swa_slots_b,
@@ -2082,7 +2168,7 @@ class PreparedGlm54Stack:
         linear_index_slab: torch.Tensor | None = None
         linear_index_raw: torch.Tensor | None = None
         recon_end_sp: torch.Tensor | None = None
-        full_end_sp: torch.Tensor | None = None
+        cycle0_current_latents: torch.Tensor | None = None
         if dcp_prefill:
             assert self.dcp is not None
             total_linear_blocks = self.dcp.max_superpages * self.dcp_size
@@ -2103,16 +2189,14 @@ class PreparedGlm54Stack:
                 .clamp(0, self.dcp.max_superpages)
                 .to(torch.int32)
             )
-            end_pos = torch.where(
-                indexed.positions[:1] >= 0,
-                indexed.positions[:1] + num_valid_tokens.to(torch.int64),
-                0,
-            )
-            full_end_sp = (
-                ((end_pos + self.page_tokens - 1) // self.page_tokens)
-                .clamp(0, self.dcp.max_superpages)
-                .to(torch.int32)
-            )
+            loop_count = getattr(self, "loop_count", self.loop_end - self.loop_start)
+            chunk_tokens = getattr(self, "tokens", int(hidden.shape[0]))
+            if loop_count > 0:
+                cycle0_current_latents = torch.empty(
+                    (loop_count, chunk_tokens, LATENT_RECORD_BYTES),
+                    dtype=torch.uint8,
+                    device=hidden.device,
+                )
 
         def _reconstruct_for_layer(layer_idx: int, dep: torch.Tensor):
             if not dcp_prefill:
@@ -2145,7 +2229,7 @@ class PreparedGlm54Stack:
             return lat, idx
 
         # 1. Prelude layers 0 .. loop_start - 1.
-        if self.pipelined_prefill and self._functional:
+        if getattr(self, "pipelined_prefill", False) and getattr(self, "_functional", False):
             hidden, swa_records = self._run_pipelined_stack(
                 hidden,
                 indexed,
@@ -2154,7 +2238,7 @@ class PreparedGlm54Stack:
                 linear_index_slab=linear_index_slab,
                 linear_index_raw=linear_index_raw,
                 recon_end_sp=recon_end_sp,
-                full_end_sp=full_end_sp,
+                cycle0_current_latents=cycle0_current_latents,
             )
         else:
             topk_indices: torch.Tensor | None = None
@@ -2190,6 +2274,13 @@ class PreparedGlm54Stack:
                     linear_latent_cache=lin_lat,
                     linear_index_cache=lin_idx,
                 )
+                if cycle0_current_latents is not None and lin_lat is not None:
+                    gather_current_latents_op(
+                        lin_lat,
+                        indexed.positions,
+                        cycle0_current_latents[index - self.loop_start],
+                        [hidden],
+                    )
                 assert topk_indices is not None and selected_lengths is not None
                 first_cycle_topk.append((topk_indices, selected_lengths))
             hidden = self.loop_gates[0].apply_residual(cycle0_in, hidden, beta0)
@@ -2206,7 +2297,8 @@ class PreparedGlm54Stack:
                     num_valid_tokens=num_valid_tokens,
                     token_scale=token_scale,
                     linear_latent_slab=linear_latent_slab,
-                    recon_end_sp=full_end_sp,
+                    recon_end_sp=recon_end_sp,
+                    cycle0_current_latents=cycle0_current_latents,
                 )
             else:
                 if dcp_decode:
@@ -2230,14 +2322,21 @@ class PreparedGlm54Stack:
                     prev_topk, prev_len = first_cycle_topk[offset]
                     lin_lat = None
                     if dcp_prefill:
-                        assert self.dcp is not None and linear_latent_slab is not None and full_end_sp is not None
+                        assert self.dcp is not None and linear_latent_slab is not None and recon_end_sp is not None
                         lin_lat = self.dcp.kv_reconstruct.reconstruct_latent(
                             self.state.layers[self.loop_start + offset].cache,
                             indexed.block_table,
-                            full_end_sp,
+                            recon_end_sp,
                             linear_latent_slab,
                             dependencies=(hidden,),
                         )
+                        if cycle0_current_latents is not None:
+                            scatter_current_latents_op(
+                                cycle0_current_latents[offset],
+                                indexed.positions,
+                                lin_lat,
+                                [lin_lat],
+                            )
                     hidden, _, _ = cycle1_layer(
                         hidden,
                         indexed,

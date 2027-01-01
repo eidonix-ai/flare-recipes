@@ -33,6 +33,38 @@ _HANDLES = itertools.count()
 _ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _PRIME_LIVE_ROWS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_HIGH_PRIORITY_AUX_STREAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _high_priority_auxiliary_stream(workspace):
+    """Return a non-pooled highest-priority overlap stream scoped to ``workspace``."""
+    cached = _HIGH_PRIORITY_AUX_STREAMS.get(workspace)
+    if cached is not None:
+        return cached
+    device = getattr(workspace, "tensor", None)
+    dev = device.device if isinstance(device, torch.Tensor) else torch.device("cuda")
+    if dev.type != "cuda":
+        return workspace.auxiliary_stream
+    try:
+        from cuda.bindings import driver as cuda
+
+        with torch.cuda.device(dev):
+            torch.cuda.current_stream(dev)
+            pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
+            if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
+                status, handle = cuda.cuStreamCreateWithPriority(
+                    cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
+                )
+            else:
+                return workspace.auxiliary_stream
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                return workspace.auxiliary_stream
+            stream = torch.cuda.ExternalStream(int(handle), device=dev)
+        weakref.finalize(stream, cuda.cuStreamDestroy, handle).atexit = False
+        _HIGH_PRIORITY_AUX_STREAMS[workspace] = stream
+        return stream
+    except (ImportError, RuntimeError, AttributeError):
+        return workspace.auxiliary_stream
 
 
 def _can_weakref_key(obj) -> bool:
@@ -611,11 +643,89 @@ def _fake_join_all_reduce(source, output, dependencies, dependency, stream):
     pass
 
 
+@torch.library.custom_op(
+    "flare::start_all_reduce_add_rms_norm",
+    mutates_args=("res_out", "norm_out"),
+)
+def _start_all_reduce_add_rms_norm(
+    source: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    res_out: torch.Tensor,
+    norm_out: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    eps: float,
+    round_before_weight: bool,
+    handle: int,
+    stream: int,
+) -> None:
+    _launch_auxiliary(
+        source,
+        res_out,
+        handle,
+        stream,
+        lambda owner, send, _out: owner.runtime.all_reduce_fused_add_rms_norm(
+            send,
+            residual,
+            weight,
+            eps=float(eps),
+            plan=owner.plan,
+            res_out=res_out,
+            norm_out=norm_out,
+            round_before_weight=bool(round_before_weight),
+        ),
+    )
+
+
+@_start_all_reduce_add_rms_norm.register_fake
+def _fake_start_all_reduce_add_rms_norm(
+    source, residual, weight, res_out, norm_out, dependencies, eps, round_before_weight, handle, stream
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_all_reduce_add_rms_norm",
+    mutates_args=("res_out", "norm_out"),
+)
+def _join_all_reduce_add_rms_norm(
+    source: torch.Tensor,
+    res_out: torch.Tensor,
+    norm_out: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    dependency: torch.Tensor,
+    stream: int,
+) -> None:
+    torch.cuda.current_stream(source.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=source.device)
+    )
+
+
+@_join_all_reduce_add_rms_norm.register_fake
+def _fake_join_all_reduce_add_rms_norm(
+    source, res_out, norm_out, dependencies, dependency, stream
+):
+    pass
+
+
 @dataclass(frozen=True)
 class PendingAllReduce:
     source: torch.Tensor
     output: torch.Tensor
     dependencies: list[torch.Tensor]
+
+
+@dataclass(frozen=True)
+class PendingAllReduceAddRmsNorm:
+    source: torch.Tensor
+    res_out: torch.Tensor
+    norm_out: torch.Tensor | None
+    dependencies: list[torch.Tensor]
+    fused: bool
+    residual: torch.Tensor | None = None
+    weight: torch.Tensor | None = None
+    eps: float = 0.0
+    round_before_weight: bool = True
 
 
 class ConcurrentAllReduce:
@@ -631,7 +741,14 @@ class ConcurrentAllReduce:
             raise ValueError("concurrent all-reduce requires an overlap arena and local plans")
         self.reduce = reduce
         self.reduce.concurrent_input = send_buffer
-        self.stream = workspace.auxiliary_stream
+        self.supports_fused_add_rms_norm = bool(getattr(reduce, "fused_add_rms_norm", False))
+        # High-priority overlap stream lets compressed DMA codec CTAs preempt
+        # concurrent multi-wave compute GEMMs instead of stalling the ring.
+        self.stream = (
+            _high_priority_auxiliary_stream(workspace)
+            if _dma(reduce.runtime)
+            else workspace.auxiliary_stream
+        )
         self.stream_handle = self.stream.cuda_stream
         required_sms = _collective_reserve_sms(reduce.runtime)
         for plan in plans:
@@ -665,6 +782,97 @@ class ConcurrentAllReduce:
     def finish(self, pending, dependency):
         _join_all_reduce(pending.source, pending.output, pending.dependencies, dependency, self.stream_handle)
         return pending.output
+
+    def start_add_rms_norm(
+        self,
+        source,
+        residual,
+        weight,
+        eps,
+        *,
+        round_before_weight: bool = True,
+        dependencies=(),
+        own_source: bool = False,
+        anchors=(),
+    ):
+        if self.supports_fused_add_rms_norm:
+            res_out = torch.empty_like(residual)
+            norm_out = torch.empty_like(residual)
+            if self.reduce.concurrent_input is not None or (own_source and self.reduce.output is None):
+                send = source
+            else:
+                send = source.clone()
+            deps = list(dependencies)
+            _start_all_reduce_add_rms_norm(
+                send,
+                residual,
+                weight,
+                res_out,
+                norm_out,
+                deps,
+                float(eps),
+                bool(round_before_weight),
+                self.reduce.handle,
+                self.stream_handle,
+            )
+            for anchor in anchors:
+                order_barrier(anchor, [res_out, norm_out])
+            return PendingAllReduceAddRmsNorm(
+                source=send,
+                res_out=res_out,
+                norm_out=norm_out,
+                dependencies=deps,
+                fused=True,
+            )
+        pending = self.start(
+            source,
+            dependencies=dependencies,
+            own_source=own_source,
+            anchors=anchors,
+        )
+        return PendingAllReduceAddRmsNorm(
+            source=pending.source,
+            res_out=pending.output,
+            norm_out=None,
+            dependencies=pending.dependencies,
+            fused=False,
+            residual=residual,
+            weight=weight,
+            eps=float(eps),
+            round_before_weight=bool(round_before_weight),
+        )
+
+    def finish_add_rms_norm(self, pending, dependency, *, fallback_fn=None):
+        if pending.fused:
+            assert pending.norm_out is not None
+            _join_all_reduce_add_rms_norm(
+                pending.source,
+                pending.res_out,
+                pending.norm_out,
+                pending.dependencies,
+                dependency,
+                self.stream_handle,
+            )
+            return pending.res_out, pending.norm_out
+        reduced = self.finish(
+            PendingAllReduce(pending.source, pending.res_out, pending.dependencies),
+            dependency,
+        )
+        assert pending.residual is not None and pending.weight is not None
+        if fallback_fn is not None:
+            return fallback_fn(pending.residual, reduced, pending.weight, pending.eps)
+        from flashinfer.triton.norm import rms_norm
+
+        res_out = pending.residual + reduced
+        norm_out = torch.empty_like(res_out)
+        rms_norm(
+            res_out,
+            pending.weight,
+            norm_out,
+            pending.eps,
+            round_before_weight=pending.round_before_weight,
+        )
+        return res_out, norm_out
 
 
 class ConcurrentChunkedAllReduce:
@@ -766,6 +974,7 @@ class PreparedAllReduce:
 
         self.runtime, self.output = runtime, output
         self.fused_addend = False
+        self.fused_add_rms_norm = False
         self.dynamic_live_rows = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
@@ -803,6 +1012,10 @@ class PreparedAllReduce:
                                     owners=(runtime,))
         elif isinstance(runtime, pcie.DmaAllReduce):
             # Copy-engine ring for prefill-sized activations.
+            self.fused_add_rms_norm = bool(
+                hasattr(runtime, "supports_fused_add_rms_norm")
+                and runtime.supports_fused_add_rms_norm(source)
+            )
             self.plan = pcie.plan(
                 pcie.dma_query_from_metadata(runtime, shape=tuple(source.shape), dtype=source.dtype),
                 runtime=runtime,

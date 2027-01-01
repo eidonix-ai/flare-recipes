@@ -98,6 +98,14 @@ def _glm54_add_rms_norm_op(
     rows, n = int(residual.shape[0]), int(residual.shape[1])
     if rows == 0:
         return
+    if not residual.is_cuda:
+        res = (residual.float() + delta.float()).to(res_out.dtype)
+        res_out.copy_(res)
+        res_f32 = res.float()
+        rms = torch.rsqrt((res_f32 * res_f32).mean(dim=-1, keepdim=True) + float(eps))
+        normed = (res_f32 * rms).to(res_out.dtype).float()
+        norm_out.copy_((normed * weight.float()).to(norm_out.dtype))
+        return
     block = int(triton.next_power_of_2(n))
     with torch.cuda.device(residual.device):
         _fused_add_rms_norm_kernel[(rows,)](
@@ -141,6 +149,8 @@ def fused_add_rms_norm(
 
 def warmup_glm54_add_rms_norm(device: torch.device, *, hidden_size: int = HIDDEN_SIZE) -> None:
     """Pre-compile the single-pass fused add+RMSNorm kernel before CUDA graph capture."""
+    if torch.device(device).type != "cuda":
+        return
     buf = torch.zeros((1, hidden_size), dtype=torch.bfloat16, device=device)
     w = torch.ones((hidden_size,), dtype=torch.bfloat16, device=device)
     block = int(triton.next_power_of_2(hidden_size))
@@ -171,6 +181,8 @@ def collect_attention_plans(attn: PreparedGlm54MLA) -> tuple[Plan, ...]:
     plans: list[Plan] = []
     for proj in attn.projections.values():
         plans.extend(_projection_plans(proj))
+    plans.extend(_projection_plans(getattr(attn, "query_absorption", None)))
+    plans.extend(_projection_plans(getattr(attn, "value_expansion", None)))
     if isinstance(getattr(attn, "mrope_plan", None), Plan):
         plans.append(attn.mrope_plan)
     writer = getattr(attn, "writer", None)

@@ -16,7 +16,11 @@ from b12x.gemm.blockscaled import NVFP4LinearWeight
 from b12x.preparation import PreparedCall
 from flashinfer.triton.norm import rms_norm
 
-from hyperflare_recipes.components.linear import BatchedUnquantizedProjection, prepare_projection
+from hyperflare_recipes.components.linear import (
+    BatchedQuantizedProjection,
+    BatchedUnquantizedProjection,
+    prepare_projection,
+)
 from hyperflare_recipes.components.sparse_mla import PreparedGlmNsaLatentCacheWriter, PreparedSparseMLA
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
 from ignition.preparation.persistent import persistent_copy
@@ -651,34 +655,84 @@ class PreparedGlm54MLA:
         )
 
         kv_b = weights["kv_b_proj"]
-        if not isinstance(kv_b, torch.Tensor) or kv_b.dtype != torch.bfloat16 or kv_b.device != device:
-            raise ValueError("GLM-5.4 absorbed kv_b_proj must be a BF16 tensor on the MLA device")
         kv_head_width = QK_NOPE_HEAD_DIM + V_HEAD_DIM
-        if kv_b.shape == (heads * kv_head_width, KV_LORA_RANK):
-            kv_b = kv_b.view(heads, kv_head_width, KV_LORA_RANK)
-        elif kv_b.shape != (heads, kv_head_width, KV_LORA_RANK):
-            raise ValueError(
-                f"GLM-5.4 kv_b_proj must have shape ({heads}, {kv_head_width}, {KV_LORA_RANK}), "
-                f"got {tuple(kv_b.shape)}"
+        if isinstance(kv_b, torch.Tensor):
+            if kv_b.dtype != torch.bfloat16 or kv_b.device != device:
+                raise ValueError("GLM-5.4 absorbed kv_b_proj tensor must be BF16 on the MLA device")
+            if kv_b.shape == (heads * kv_head_width, KV_LORA_RANK):
+                kv_b = kv_b.view(heads, kv_head_width, KV_LORA_RANK)
+            elif kv_b.shape != (heads, kv_head_width, KV_LORA_RANK):
+                raise ValueError(
+                    f"GLM-5.4 kv_b_proj must have shape ({heads}, {kv_head_width}, {KV_LORA_RANK}), "
+                    f"got {tuple(kv_b.shape)}"
+                )
+            self._kv_b_quantized = False
+            self.absorb_weights = kv_b[:, :QK_NOPE_HEAD_DIM, :]
+            self.expand_weights = kv_b[:, QK_NOPE_HEAD_DIM:, :]
+            self.query_absorption = BatchedUnquantizedProjection(
+                scratch.query.reshape(-1)[: heads * rows * QK_NOPE_HEAD_DIM].view(heads, rows, QK_NOPE_HEAD_DIM),
+                self.absorb_weights,
+                scratch.attended.transpose(0, 1),
+                major="n",
+                session=session,
+                name=f"{name}.absorb_query",
             )
-        self.absorb_weights = kv_b[:, :QK_NOPE_HEAD_DIM, :]
-        self.expand_weights = kv_b[:, QK_NOPE_HEAD_DIM:, :]
-        self.query_absorption = BatchedUnquantizedProjection(
-            scratch.query.reshape(-1)[: heads * rows * QK_NOPE_HEAD_DIM].view(heads, rows, QK_NOPE_HEAD_DIM),
-            self.absorb_weights,
-            scratch.attended.transpose(0, 1),
-            major="n",
-            session=session,
-            name=f"{name}.absorb_query",
-        )
-        self.value_expansion = BatchedUnquantizedProjection(
-            scratch.attended.transpose(0, 1),
-            self.expand_weights,
-            scratch.expanded.transpose(0, 1),
-            major="k",
-            session=session,
-            name=f"{name}.expand_value",
-        )
+            self.value_expansion = BatchedUnquantizedProjection(
+                scratch.attended.transpose(0, 1),
+                self.expand_weights,
+                scratch.expanded.transpose(0, 1),
+                major="k",
+                session=session,
+                name=f"{name}.expand_value",
+            )
+        else:
+            packed = getattr(kv_b, "weight", None)
+            values = getattr(packed, "values", None)
+            scale_rows = getattr(packed, "scale_rows", None)
+            expected_values_shape = (heads * kv_head_width, KV_LORA_RANK)
+            expected_scales_shapes = (
+                (heads * kv_head_width, KV_LORA_RANK // 32),
+                (1, heads * kv_head_width, KV_LORA_RANK // 32),
+            )
+            if (
+                not isinstance(values, torch.Tensor)
+                or not isinstance(scale_rows, torch.Tensor)
+                or values.dtype != torch.float8_e4m3fn
+                or scale_rows.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+                or values.device != device
+                or scale_rows.device != device
+                or tuple(values.shape) != expected_values_shape
+                or tuple(scale_rows.shape) not in expected_scales_shapes
+            ):
+                raise ValueError(
+                    "GLM-5.4 absorbed kv_b_proj must be a BF16 tensor or MXFP8LinearWeight "
+                    f"matching ({heads * kv_head_width}, {KV_LORA_RANK}) on {device}"
+                )
+            vals_3d = values.view(heads, kv_head_width, KV_LORA_RANK)
+            scales_e8m0 = (
+                scale_rows.view(torch.float8_e8m0fnu)
+                if scale_rows.dtype == torch.uint8
+                else scale_rows
+            ).view(heads, kv_head_width, KV_LORA_RANK // 32)
+            self._kv_b_quantized = True
+            self.absorb_weights = (vals_3d[:, :QK_NOPE_HEAD_DIM, :], scales_e8m0[:, :QK_NOPE_HEAD_DIM, :])
+            self.expand_weights = (vals_3d[:, QK_NOPE_HEAD_DIM:, :], scales_e8m0[:, QK_NOPE_HEAD_DIM:, :])
+            self.query_absorption = BatchedQuantizedProjection(
+                scratch.query.reshape(-1)[: heads * rows * QK_NOPE_HEAD_DIM].view(heads, rows, QK_NOPE_HEAD_DIM),
+                self.absorb_weights,
+                scratch.absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
+                major="n",
+                session=session,
+                name=f"{name}.absorb_query",
+            )
+            self.value_expansion = BatchedQuantizedProjection(
+                scratch.attended.transpose(0, 1),
+                self.expand_weights,
+                scratch.expanded.transpose(0, 1),
+                major="k",
+                session=session,
+                name=f"{name}.expand_value",
+            )
 
         if not dual_bank and module.indexer is not None and not module.skip_topk:
             if state.index is None:
@@ -925,6 +979,7 @@ class PreparedGlm54MLA:
         view.inv_freq = self.inv_freq
         view.mrope_plan = self.mrope_plan
         view.projections = self.projections
+        view._kv_b_quantized = self._kv_b_quantized
         view.absorb_weights = self.absorb_weights
         view.expand_weights = self.expand_weights
         view.query_absorption = self.query_absorption
@@ -1207,11 +1262,18 @@ class PreparedGlm54MLA:
             absorbed_query = torch.empty(
                 (rows, self.heads, ABSORBED_HEAD_DIM), dtype=torch.bfloat16, device=device
             )
-            _bmm_into_absorbed(
-                query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
-                self.query_absorption.weight,
-                absorbed_query,
-            )
+            if self._kv_b_quantized:
+                self.query_absorption(
+                    query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
+                    output=absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
+                )
+                absorbed_query[:, :, KV_LORA_RANK:].zero_()
+            else:
+                _bmm_into_absorbed(
+                    query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
+                    self.query_absorption.weight,
+                    absorbed_query,
+                )
             k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
             run_mrope(
                 self.mrope_plan,
@@ -1366,13 +1428,14 @@ class PreparedGlm54MLA:
                 resolved_main_cache = self.cache if linear_latent_cache is None else linear_latent_cache
                 assert self.attention is not None and self.value_expansion is not None
                 if self.attention.output is None and not self.attention.return_lse:
+                    expand_target = self.value_expansion if self._kv_b_quantized else self.value_expansion.weight
                     if self.dual_bank:
                         expanded = self.attention.attend_and_expand(
                             absorbed_query,
                             topk_indices,
                             visible,
                             selected_lengths,
-                            self.value_expansion.weight,
+                            expand_target,
                             cache=resolved_main_cache,
                             extra_cache=resolved_extra_cache,
                             extra_selected=swa_indices,
@@ -1384,7 +1447,7 @@ class PreparedGlm54MLA:
                             topk_indices,
                             visible,
                             selected_lengths,
-                            self.value_expansion.weight,
+                            expand_target,
                             cache=resolved_main_cache,
                         )
                 else:
@@ -1443,11 +1506,18 @@ class PreparedGlm54MLA:
         q_flat = self.projections["q_b_proj"](s.query_residual)
         if q_flat.data_ptr() != s.query.data_ptr():
             s.query.view(rows, -1).copy_(q_flat)
-        q_abs_nope = self.query_absorption(
-            s.query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
-        ).transpose(0, 1)
-        s.absorbed_query[:, :, :KV_LORA_RANK].copy_(q_abs_nope)
-        s.absorbed_query[:, :, KV_LORA_RANK:].zero_()
+        if self._kv_b_quantized:
+            self.query_absorption(
+                s.query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
+                output=s.absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
+            )
+            s.absorbed_query[:, :, KV_LORA_RANK:].zero_()
+        else:
+            q_abs_nope = self.query_absorption(
+                s.query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
+            ).transpose(0, 1)
+            s.absorbed_query[:, :, :KV_LORA_RANK].copy_(q_abs_nope)
+            s.absorbed_query[:, :, KV_LORA_RANK:].zero_()
         s.k_pe.zero_()
         run_mrope(
             self.mrope_plan,
