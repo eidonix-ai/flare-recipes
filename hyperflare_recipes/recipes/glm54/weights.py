@@ -408,6 +408,9 @@ class Glm54WeightLoader(DirectWeightLoader):
         self.draft_projection_quantization = _normalize_draft_linear_quantization(
             draft_projection_quantization, name="draft_projection_quantization"
         )
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot, world_size=shard.world_size)
         self.peers = peers
         self.shared_columns: SharedColumnReads | None = None
         self.config = Glm54Config.load(manifest.snapshot)
@@ -507,6 +510,53 @@ class Glm54WeightLoader(DirectWeightLoader):
             return nvfp4_draft_projection(weight)
         raise ValueError(f"unsupported linear conversion mode: {mode!r}")
 
+    @property
+    def quantization(self):
+        """Resolve ModelOpt mixed-precision declarations or MXFP8 scale maps for BVT/MXFP8 checkpoints."""
+        if hasattr(self, "_glm54_quant_cache"):
+            return self._glm54_quant_cache
+        import json as _json
+
+        raw = _json.loads((self.manifest.metadata_path / "config.json").read_text())
+        qcfg = raw.get("quantization_config") or {}
+        if qcfg.get("quant_method") in ("mxfp8", "bvt"):
+            qmap = {}
+            for name in self._sources:
+                if name.endswith(".weight_scale_inv"):
+                    pref = name[: -len(".weight_scale_inv")]
+                    qmap[pref] = {"quant_algo": "MXFP8", "group_size": 32}
+            self._glm54_quant_cache = qmap
+            return qmap
+        self._glm54_quant_cache = super().quantization
+        return self._glm54_quant_cache
+
+    def _scale_name_for(self, prefix: str) -> str:
+        return "weight_scale_inv" if f"{prefix}.weight_scale_inv" in self._sources else "weight_scale"
+
+    def _load_bf16_or_dequant_mxfp8(self, prefix: str, *, extent=None):
+        """Load a BF16 tensor directly or dequantize an MXFP8 weight matrix into persistent BF16."""
+        import torch
+        from ignition.preparation.persistent import persistent_copy
+
+        fmt = self.linear_format(prefix)
+        if fmt == "bfloat16":
+            return self.load_tensor(f"{prefix}.weight", extent=extent)
+        if fmt != "mxfp8":
+            raise ValueError(f"{prefix}: expected bfloat16 or mxfp8, got {fmt!r}")
+        sname = self._scale_name_for(prefix)
+        w_fp8 = self.load_tensor(f"{prefix}.weight", extent=extent, temporary=True)
+        sc_u8 = self.load_tensor(f"{prefix}.{sname}", extent=extent, temporary=True)
+        if sc_u8.dtype != torch.uint8:
+            sc_u8 = sc_u8.view(torch.uint8)
+        scale_f32 = torch.ldexp(torch.ones_like(sc_u8, dtype=torch.float32), sc_u8.to(torch.int32) - 127)
+        rows, cols = w_fp8.shape
+        w_bf16 = (w_fp8.to(torch.float32).view(rows, cols // 32, 32) * scale_f32.unsqueeze(-1)).view(
+            rows, cols
+        ).to(torch.bfloat16)
+        out = persistent_copy(w_bf16)
+        del w_fp8, sc_u8, scale_f32, w_bf16
+        return out
+
     def _load_projection(
         self,
         prefix: str,
@@ -517,7 +567,13 @@ class Glm54WeightLoader(DirectWeightLoader):
     ) -> object:
         fmt = self.linear_format(prefix)
         will_convert = convert is not None and fmt == "bfloat16"
-        loaded = self.load_linear(prefix, rows=rows, columns=columns, temporary=will_convert)
+        loaded = self.load_linear_group(
+            (prefix,),
+            row_ranges=(rows,),
+            column_range=columns,
+            scale_name=self._scale_name_for(prefix),
+            temporary=will_convert,
+        )
         if not will_convert:
             return loaded
         result = self._convert_bf16_linear(loaded, mode=convert)
@@ -538,6 +594,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             prefixes,
             row_ranges=row_ranges,
             column_range=column_range,
+            scale_name=self._scale_name_for(prefixes[0]),
             temporary=will_convert,
         )
         if not will_convert:
@@ -592,7 +649,11 @@ class Glm54WeightLoader(DirectWeightLoader):
         rows = self.shard.padded_partition(text.vocab_size, alignment=64)
         fmt = self.linear_format("lm_head")
         if fmt != "bfloat16":
-            head = self.load_linear("lm_head", rows=rows)
+            head = self.load_linear_group(
+                ("lm_head",),
+                row_ranges=(rows,),
+                scale_name=self._scale_name_for("lm_head"),
+            )
             draft_head = None
             if mtp and draft_head_quantization == "nvfp4":
                 from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
@@ -649,9 +710,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             "kv_a_layernorm.weight": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
         }
         # Absorbed kv_b_proj stays BF16 as [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
-        if self.linear_format(f"{prefix}.kv_b_proj") != "bfloat16":
-            raise ValueError(f"{prefix}.kv_b_proj: GLM-5.4 MLA absorption requires BF16 weights")
-        kv_b = self.load_tensor(f"{prefix}.kv_b_proj.weight", extent=slice(*kv_rows))
+        kv_b = self._load_bf16_or_dequant_mxfp8(f"{prefix}.kv_b_proj", extent=slice(*kv_rows))
         expected_kv_shape = (local_heads * kv_head_width, text.kv_lora_rank)
         if kv_b.shape != expected_kv_shape or kv_b.dtype != torch.bfloat16:
             raise ValueError(
@@ -666,7 +725,7 @@ class Glm54WeightLoader(DirectWeightLoader):
                 ("indexer.wq_b", (text.index_n_heads * text.index_head_dim, text.q_lora_rank)),
                 ("indexer.weights_proj", (text.index_n_heads, text.hidden_size)),
             ):
-                weight = self.load_tensor(f"{prefix}.{key}.weight")
+                weight = self._load_bf16_or_dequant_mxfp8(f"{prefix}.{key}")
                 if weight.shape != expected_shape or weight.dtype != torch.bfloat16:
                     raise ValueError(
                         f"{prefix}.{key}.weight: expected BF16 {expected_shape}, "
@@ -715,10 +774,15 @@ class Glm54WeightLoader(DirectWeightLoader):
         if not self.compress_expert_scales:
             return False
         text = self.config.text_config
+        bvt_layers = () if self._bvt_source is None else self._bvt_source.layers
         first_moe = text.first_k_dense_replace
-        if first_moe < text.num_hidden_layers:
+        if any(layer not in bvt_layers for layer in range(first_moe, text.num_hidden_layers)):
             return True
-        return bool(mtp and self.draft_expert_quantization == "nvfp4_w4a16")
+        return bool(
+            mtp
+            and self.draft_expert_quantization == "nvfp4_w4a16"
+            and text.num_hidden_layers not in bvt_layers
+        )
 
     def allocate_expert_scale_scratch(self, expert_count: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         text = self.config.text_config
@@ -788,10 +852,13 @@ class Glm54WeightLoader(DirectWeightLoader):
         else:
             experts = self.load_experts(layer, scale_scratch=scale_scratch, draft=draft)
 
-        fmt, mode = self._expert_format(prefix + ".experts", (0,))
-        experts_a4_prefill = bool(
-            not draft and fmt in ("nvfp4", "nvfp4_csf") and mode == "a4" and self._a4_prefill_enabled()
-        )
+        if self._bvt_source is not None and layer in self._bvt_source.layers:
+            experts_a4_prefill = False
+        else:
+            fmt, mode = self._expert_format(prefix + ".experts", (0,))
+            experts_a4_prefill = bool(
+                not draft and fmt in ("nvfp4", "nvfp4_csf") and mode == "a4" and self._a4_prefill_enabled()
+            )
         return MoEWeights(
             router=router,
             correction=correction,
@@ -984,6 +1051,22 @@ class Glm54WeightLoader(DirectWeightLoader):
             raise ValueError(f"GLM-5.4 expert IDs must be distinct integers in [0, {text.n_routed_experts})")
 
         extent = self.shard.partition(text.moe_intermediate_size, alignment=32)
+        if self._bvt_source is not None and expert_ids is None and layer in self._bvt_source.layers:
+            from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
+
+            return load_bvt_pair8k_layer(
+                self._bvt_source,
+                layer=layer,
+                tp_rank=self.shard.rank,
+                world_size=self.shard.world_size,
+                device=self.device,
+                num_experts=text.n_routed_experts,
+                top_k=text.num_experts_per_tok,
+                hidden_size=text.hidden_size,
+                local_intermediate_size=extent[1] - extent[0],
+                global_intermediate_size=text.moe_intermediate_size,
+                default_swiglu_limit=0.0,
+            )
         fmt, mode = self._expert_format(prefix, ids)
 
         if fmt == "bfloat16":

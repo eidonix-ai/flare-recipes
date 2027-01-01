@@ -18,6 +18,11 @@ from hyperflare_recipes.components.collectives import (
     PreparedAllReduceRMSNorm,
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.persistent_decode import (
+    PreparedBvtDecodeFfn,
+    inspect_bvt_decode_ffn,
+)
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
 from hyperflare_recipes.components.weights import MLPWeights
@@ -26,7 +31,14 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS
 from .indexer import IndexMetadata
 from .mla import HIDDEN_SIZE, NUM_HEADS, MLAScratch, PreparedGlm54MLA
-from .moe import SUPPORTED_WORLD_SIZES, MoeScratch, PreparedGlm54Moe
+from .moe import (
+    MOE_INTERMEDIATE_SIZE,
+    ROUTED_SCALING_FACTOR,
+    SUPPORTED_WORLD_SIZES,
+    TOP_K,
+    MoeScratch,
+    PreparedGlm54Moe,
+)
 from .state import MLAState
 from .weights import LayerWeights, MoEWeights
 
@@ -191,6 +203,8 @@ class PreparedGlm54DecoderLayer:
         reserve_sms: int = 0,
         steering: LayerSteeringV2 | None = None,
         dcp=None,
+        shard: TensorParallelShard | None = None,
+        persistent_scratch_pool: dict[tuple, torch.Tensor] | None = None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 decoder layer mode must be 'decode' or 'prefill', got {mode!r}")
@@ -270,49 +284,106 @@ class PreparedGlm54DecoderLayer:
             )
 
         self.is_moe = isinstance(layer_weights.mlp, MoEWeights)
+        self.persistent_ffn: PreparedBvtDecodeFfn | None = None
         if self.is_moe:
             if not isinstance(scratch.mlp, MoeScratch):
                 raise TypeError("sparse GLM-5.4 decoder layer requires MoeScratch")
-            self.mlp: PreparedGlm54Moe | PreparedMLP = PreparedGlm54Moe(
-                module.mlp,
-                scratch.normalized,
-                layer_weights.mlp,
-                scratch.mlp,
-                session=session,
-                name=f"{name}.moe",
-                workspace=workspace,
-                prefill=mode == "prefill",
-                reserve_sms=reserve_sms,
-                num_valid_tokens=num_valid_tokens,
+            ffn_world_size = (
+                int(shard.world_size)
+                if shard is not None
+                else MOE_INTERMEDIATE_SIZE // int(scratch.mlp.shared.intermediate.shape[1])
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
-            if self.fused_mlp_reduce:
-                self.mlp_reduce: PreparedAllReduceAdd | PreparedAllReduce = PreparedAllReduceAdd(
-                    scratch.mlp.routed,
-                    scratch.residual,
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.mlp_reduce_add",
-                    input_addend=scratch.mlp.shared.output,
-                )
+            if shard is not None:
+                ffn_rank = int(shard.rank)
+            elif ffn_world_size == 1:
+                ffn_rank = 0
             else:
-                self.mlp_reduce = PreparedAllReduce(
-                    scratch.mlp.routed,
-                    scratch.mlp_output,
+                ffn_rank = int(getattr(runtime, "rank", -1))
+            bvt_ffn_info = (
+                inspect_bvt_decode_ffn(
+                    layer_weights.mlp.router,
+                    layer_weights.mlp.experts,
+                    shared=layer_weights.mlp.shared,
+                    correction=layer_weights.mlp.correction,
+                    tokens=int(source.shape[0]),
+                    hidden_size=HIDDEN_SIZE,
+                    top_k=TOP_K,
+                    score_func="sigmoid",
+                    renormalize=True,
+                    routed_scaling_factor=ROUTED_SCALING_FACTOR,
+                    swiglu_limit=None,
+                    world_size=ffn_world_size,
+                    rank=ffn_rank,
+                    mode=mode,
                     runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.mlp_reduce",
-                    has_addend=True,
+                    device=source.device,
+                    has_valid_tokens=num_valid_tokens is not None,
                 )
-            if hasattr(self.mlp, "set_schedule_combine_output"):
-                self.mlp.set_schedule_combine_output(
+                if mode == "decode" and 0 <= ffn_rank < ffn_world_size
+                else None
+            )
+            if bvt_ffn_info is not None:
+                bvt_spec, bvt_tensors, bvt_attachment = bvt_ffn_info
+                module.mlp.gate.weight = torch.nn.Parameter(
+                    layer_weights.mlp.router, requires_grad=False
+                )
+                module.mlp.gate.e_score_correction_bias = layer_weights.mlp.correction
+                self.persistent_ffn = PreparedBvtDecodeFfn(
+                    bvt_spec,
+                    bvt_tensors,
+                    runtime=runtime,
+                    p8_attachment=bvt_attachment,
+                )
+                self.persistent_ffn.declare_plans(
                     session,
-                    combine_output=not (
-                        self.fused_mlp_reduce or getattr(self.mlp_reduce, "fused_addend", False)
-                    ),
+                    workspace=workspace,
+                    name=f"{name}.bvt_decode_ffn",
+                    local_scratch_pool=persistent_scratch_pool,
                 )
+                self.mlp: PreparedGlm54Moe | PreparedMLP | None = None
+                self.fused_mlp_reduce = False
+                self.mlp_reduce: PreparedAllReduceAdd | PreparedAllReduce | None = None
+            else:
+                self.mlp = PreparedGlm54Moe(
+                    module.mlp,
+                    scratch.normalized,
+                    layer_weights.mlp,
+                    scratch.mlp,
+                    session=session,
+                    name=f"{name}.moe",
+                    workspace=workspace,
+                    prefill=mode == "prefill",
+                    reserve_sms=reserve_sms,
+                    num_valid_tokens=num_valid_tokens,
+                )
+                self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
+                if self.fused_mlp_reduce:
+                    self.mlp_reduce = PreparedAllReduceAdd(
+                        scratch.mlp.routed,
+                        scratch.residual,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce_add",
+                        input_addend=scratch.mlp.shared.output,
+                    )
+                else:
+                    self.mlp_reduce = PreparedAllReduce(
+                        scratch.mlp.routed,
+                        scratch.mlp_output,
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.mlp_reduce",
+                        has_addend=True,
+                    )
+                if hasattr(self.mlp, "set_schedule_combine_output"):
+                    self.mlp.set_schedule_combine_output(
+                        session,
+                        combine_output=not (
+                            self.fused_mlp_reduce or getattr(self.mlp_reduce, "fused_addend", False)
+                        ),
+                    )
         else:
             if not isinstance(layer_weights.mlp, MLPWeights) or not isinstance(scratch.mlp, MLPScratch):
                 raise TypeError("dense GLM-5.4 decoder layer requires MLPWeights and MLPScratch")
@@ -396,6 +467,7 @@ class PreparedGlm54DecoderLayer:
         view.fused_attention_reduce = self.fused_attention_reduce
         view.attention_reduce = self.attention_reduce
         view.is_moe = self.is_moe
+        view.persistent_ffn = self.persistent_ffn
         view.mlp = self.mlp
         view.fused_mlp_reduce = self.fused_mlp_reduce
         view.mlp_reduce = self.mlp_reduce
@@ -405,8 +477,12 @@ class PreparedGlm54DecoderLayer:
         if self._shared_functional:
             return
         self.attention_reduce.functional(session=session)
-        self.mlp.functional(session=session)
-        self.mlp_reduce.functional(session=session)
+        if self.persistent_ffn is not None:
+            self.persistent_ffn.functional(session=session)
+        else:
+            assert self.mlp is not None and self.mlp_reduce is not None
+            self.mlp.functional(session=session)
+            self.mlp_reduce.functional(session=session)
         self._shared_functional = True
 
     def functional(self, *, session) -> PreparedGlm54DecoderLayer:
@@ -512,7 +588,14 @@ class PreparedGlm54DecoderLayer:
                     round_before_weight=True,
                 )
 
-            if self.is_moe:
+            if self.persistent_ffn is not None:
+                out = self.persistent_ffn(
+                    norm_mlp,
+                    residual,
+                    num_valid_tokens=num_valid_tokens,
+                )
+            elif self.is_moe:
+                assert self.mlp is not None and self.mlp_reduce is not None
                 if self.fused_mlp_reduce:
                     routed, shared = self.mlp(
                         norm_mlp,
@@ -583,7 +666,14 @@ class PreparedGlm54DecoderLayer:
             )
             norm_mlp = s.normalized
 
-        if self.is_moe:
+        if self.persistent_ffn is not None:
+            self.persistent_ffn(
+                norm_mlp,
+                s.residual,
+                num_valid_tokens=num_valid_tokens,
+            )
+        elif self.is_moe:
+            assert self.mlp is not None and self.mlp_reduce is not None
             if self.fused_mlp_reduce:
                 routed, shared = self.mlp(
                     norm_mlp,

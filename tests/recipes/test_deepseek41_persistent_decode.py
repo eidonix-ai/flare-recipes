@@ -1967,7 +1967,7 @@ def test_bvt33_tp2_and_tp4_routing_megakernel_and_trellismx_p8_fallback(monkeypa
         assert spec_m.bvt_rate_k_step == (3, 4, 5, 6, 7, 8)
         assert spec_m.bvt_rate_s_bits == (11, 11, 11, 10, 9, 8)
         assert att_m is att
-        assert supported_backends[-1] == "bvt33"
+        assert supported_backends[-1] == "bvt"
         for bank_key in (
             "w1_codes",
             "w1_offsets",

@@ -29,6 +29,7 @@ from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar
 from hyperflare_recipes.components.image_specs import GLM54_IMAGE_SPEC, GLM54_VIDEO_SPEC
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.persistent_decode import bvt_decode_ffn_min_all_reduce_tokens
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
     PromptScoring,
@@ -753,6 +754,10 @@ def prepare_rank(
                     )
                     if prefill_collective is not None
                     else config.token_capacity
+                )
+                ar_tokens = max(
+                    ar_tokens,
+                    bvt_decode_ffn_min_all_reduce_tokens(decode_rows, shard.world_size),
                 )
                 collective = create_all_reduce_runtime(
                     group,

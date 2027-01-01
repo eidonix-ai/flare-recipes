@@ -167,6 +167,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     },
     "components.paged_tma": {"PreparedTma": 1},
     "components.peer_record_gather": {"PreparedPeerRecordGather": 1},
+    "components.persistent_decode": {"PreparedBvtDecodeFfn": 1},
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
     "components.row_ownership": {
         "PreparedCandidateOwnerStage": 1,

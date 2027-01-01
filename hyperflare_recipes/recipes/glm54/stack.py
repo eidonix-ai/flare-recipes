@@ -1154,6 +1154,7 @@ class PreparedGlm54Stack:
         steering_layers = getattr(getattr(weights, "steering", None), "layers", None)
         self.layers: list[PreparedGlm54DecoderLayer] = []
         self.cycle1_layers: list[PreparedGlm54DecoderLayer] = []
+        persistent_scratch_pool: dict[tuple, torch.Tensor] = {}
 
         for index, (module, layer_weights, layer_state) in enumerate(
             zip(language.layers, weights.layers, state.layers, strict=True)
@@ -1181,6 +1182,8 @@ class PreparedGlm54Stack:
                 num_valid_tokens=metadata.indexed.num_tokens,
                 steering=layer_steering,
                 dcp=dcp,
+                shard=weights.shard,
+                persistent_scratch_pool=persistent_scratch_pool,
             )
             self.layers.append(layer)
             if self.loop_start <= index < self.loop_end:

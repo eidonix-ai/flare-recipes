@@ -1639,21 +1639,30 @@ def load_bvt_pair8k_layer(
         runtime.sidecar_manifest_sha256 = source.manifest_sha256
         del staged_tensors
 
-        # Persist remaining small runtime tensors (W1/W2 LUTs + boundary vectors) into CoreStorage.
+        # Persist remaining small runtime tensors (W1/W2 LUTs + boundary vectors) into CoreStorage,
+        # preserving aliasing between views (e.g. pair8k_lut_u8 / w2_lut_u8 / w2_lut_u16).
         persist_attrs = list(runtime.persistent_tensors)
-        for extra_lut_attr in ("w2_codebook_lut_u16", "w2_pair8k_lut_u8", "w2_lut_u16"):
-            if extra_lut_attr not in persist_attrs and hasattr(runtime, extra_lut_attr):
-                persist_attrs.append(extra_lut_attr)
+        for attr, val in vars(runtime).items():
+            if attr not in persist_attrs and isinstance(val, torch.Tensor) and val.is_cuda:
+                persist_attrs.append(attr)
+        copied_by_src_ptr: dict[int, torch.Tensor] = {}
         for attr in persist_attrs:
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
-                if int(old_t.data_ptr()) in persisted_ptrs:
+                src_ptr = int(old_t.data_ptr())
+                if src_ptr in persisted_ptrs:
                     continue
-                pt = persistent_copy(old_t)
-                record_numeric_tensor(pt)
+                base_pt = copied_by_src_ptr.get(src_ptr)
+                if base_pt is not None and base_pt.nbytes == old_t.nbytes:
+                    pt = base_pt.view(torch.uint8).view(old_t.dtype).view(old_t.shape)
+                else:
+                    pt = persistent_copy(old_t)
+                    record_numeric_tensor(pt)
+                    copied_by_src_ptr[src_ptr] = pt
+                    persisted_ptrs.add(int(pt.data_ptr()))
                 setattr(runtime, attr, pt)
-                persisted_ptrs.add(int(pt.data_ptr()))
                 del old_t
+        del copied_by_src_ptr
 
         prepared = prepare_trellismx_bvt32_experts(
             runtime,

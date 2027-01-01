@@ -85,6 +85,10 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 __all__ = [
+    "BVT_DECODE_FFN_TUNING",
+    "BvtDecodeFfnPlanConfig",
+    "BvtDecodeFfnPlanQuery",
+    "BvtDecodeFfnSpec",
     "EPILOGUE_COLLAPSE_FINAL_NORM",
     "EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED",
     "EPILOGUE_FUSED_NEXT_PRE_ATTN",
@@ -93,13 +97,21 @@ __all__ = [
     "PersistentDecodePlanConfig",
     "PersistentDecodePlanQuery",
     "PersistentDecodeSpec",
+    "PreparedBvtDecodeFfn",
     "PreparedPersistentDecodeLayer",
+    "bvt_decode_ffn_min_all_reduce_tokens",
     "compile_max_tokens_bucket",
+    "inspect_bvt_decode_ffn",
     "inspect_persistent_decode_layer",
     "link_persistent_decode_layers",
 ]
 
+_LAMPORT_MAX_BANKS = int(getattr(_b12x_decode, "LAMPORT_MAX_BANKS", 4))
+
 _PERSISTENT_DECODE_OWNERS: weakref.WeakValueDictionary[int, "PreparedPersistentDecodeLayer"] = (
+    weakref.WeakValueDictionary()
+)
+_BVT_DECODE_FFN_OWNERS: weakref.WeakValueDictionary[int, "PreparedBvtDecodeFfn"] = (
     weakref.WeakValueDictionary()
 )
 _PERSISTENT_DECODE_HANDLES = itertools.count()
@@ -157,20 +169,34 @@ def _extract_bvt33_rate_ids(tensor: torch.Tensor) -> frozenset[int] | None:
 
 
 def _bvt33_compile_capabilities(compile_fn) -> dict[str, bool]:
-    """Inspect explicit named parameters of ``compile_bvt33_decode_layer`` (fail-closed)."""
+    """Inspect explicit named parameters of ``compile_bvt_decode_layer`` (fail-closed)."""
     if compile_fn is None:
         return {
             "has_w1_w2_sign_xor_mode": False,
             "has_allow_dual2_split": False,
+            "has_allow_dual2_hi_split": False,
             "has_allow_dual2": False,
             "has_allow_dual2_delta3": False,
             "has_w2_lut": False,
+            "supports_runtime_w2_lut": False,
+            "has_use_mhc": False,
         }
     try:
         callable_obj = compile_fn.__init__ if isinstance(compile_fn, type) else compile_fn
         params = inspect.signature(callable_obj).parameters
     except (TypeError, ValueError):
         params = {}
+    has_w2_lut_param = "has_w2_lut" in params
+    supports_runtime_w2_lut = has_w2_lut_param
+    if not supports_runtime_w2_lut and str(getattr(compile_fn, "__module__", "")).startswith("b12x.decode"):
+        try:
+            from b12x.decode import _args as _bvt_args
+
+            supports_runtime_w2_lut = hasattr(_bvt_args, "BVT_ARG_W2_LUT_U16") or hasattr(
+                _bvt_args, "BVT33_ARG_W2_LUT_U16"
+            )
+        except Exception:
+            supports_runtime_w2_lut = False
     return {
         "has_w1_w2_sign_xor_mode": (
             "w1_sign_xor_mode" in params and "w2_sign_xor_mode" in params
@@ -178,10 +204,27 @@ def _bvt33_compile_capabilities(compile_fn) -> dict[str, bool]:
         "has_allow_dual2_split": (
             "allow_dual2_w1" in params and "allow_dual2_w2" in params
         ),
+        "has_allow_dual2_hi_split": (
+            "allow_dual2_hi_w1" in params and "allow_dual2_hi_w2" in params
+        ),
         "has_allow_dual2": "allow_dual2" in params,
         "has_allow_dual2_delta3": "allow_dual2_delta3" in params,
-        "has_w2_lut": "has_w2_lut" in params,
+        "has_w2_lut": has_w2_lut_param,
+        "supports_runtime_w2_lut": supports_runtime_w2_lut,
+        "has_use_mhc": "use_mhc" in params and "ffn_only" in params,
     }
+
+
+def _bvt_decode_is_supported(
+    *args,
+    backend: str,
+    fallback_backend: str,
+    **kwargs,
+) -> bool:
+    """Query ``b12x.decode.is_supported`` with canonical ``bvt`` backend name first."""
+    if _b12x_decode_is_supported(*args, backend=backend, **kwargs):
+        return True
+    return bool(_b12x_decode_is_supported(*args, backend=fallback_backend, **kwargs))
 
 
 def _bvt33_extra_compile_kwargs(
@@ -192,6 +235,8 @@ def _bvt33_extra_compile_kwargs(
     allow_dual2_w1: bool,
     allow_dual2_w2: bool,
     has_w2_lut: bool,
+    allow_dual2_hi_w1: bool = False,
+    allow_dual2_hi_w2: bool = False,
 ) -> dict[str, object]:
     """Return optional per-matrix dual-plane kwargs accepted by ``target_fn``."""
     caps = _bvt33_compile_capabilities(target_fn)
@@ -204,6 +249,9 @@ def _bvt33_extra_compile_kwargs(
         extra["allow_dual2_w2"] = bool(allow_dual2_w2)
     elif caps["has_allow_dual2"]:
         extra["allow_dual2"] = bool(allow_dual2_w1 or allow_dual2_w2)
+    if caps["has_allow_dual2_hi_split"]:
+        extra["allow_dual2_hi_w1"] = bool(allow_dual2_hi_w1)
+        extra["allow_dual2_hi_w2"] = bool(allow_dual2_hi_w2)
     if caps["has_w2_lut"]:
         extra["has_w2_lut"] = bool(has_w2_lut)
     return extra
@@ -728,7 +776,9 @@ def _inspect_bvt33_hyb_e4m3(
     spec = spec_fn() if callable(spec_fn) else None
 
     if not (
-        bool(getattr(spec, "is_bvt33_pair8k", False))
+        bool(getattr(spec, "is_bvt_pair8k", False))
+        or bool(getattr(p8_moe, "is_bvt_pair8k", False))
+        or bool(getattr(spec, "is_bvt33_pair8k", False))
         or bool(getattr(p8_moe, "is_bvt33_pair8k", False))
     ):
         return None
@@ -873,11 +923,21 @@ def _inspect_bvt33_hyb_e4m3(
     if (w1_rate_ids | w2_rate_ids) - _BVT33_N32K64_ALL_RATE_IDS:
         return None
 
-    allow_dual2_w1 = bool(w1_rate_ids & _BVT33_N32K64_DUAL2_RATE_IDS) or bool(
-        getattr(p8_moe, "allow_dual2_w1", getattr(spec, "allow_dual2_w1", False))
+    allow_dual2_hi_w1 = bool(w1_rate_ids & _BVT33_N32K64_DUAL2_DELTA3_RATE_IDS) or bool(
+        getattr(p8_moe, "allow_dual2_hi_w1", getattr(spec, "allow_dual2_hi_w1", False))
     )
-    allow_dual2_w2 = bool(w2_rate_ids & _BVT33_N32K64_DUAL2_RATE_IDS) or bool(
-        getattr(p8_moe, "allow_dual2_w2", getattr(spec, "allow_dual2_w2", False))
+    allow_dual2_hi_w2 = bool(w2_rate_ids & _BVT33_N32K64_DUAL2_DELTA3_RATE_IDS) or bool(
+        getattr(p8_moe, "allow_dual2_hi_w2", getattr(spec, "allow_dual2_hi_w2", False))
+    )
+    allow_dual2_w1 = (
+        allow_dual2_hi_w1
+        or bool(w1_rate_ids & _BVT33_N32K64_DUAL2_RATE_IDS)
+        or bool(getattr(p8_moe, "allow_dual2_w1", getattr(spec, "allow_dual2_w1", False)))
+    )
+    allow_dual2_w2 = (
+        allow_dual2_hi_w2
+        or bool(w2_rate_ids & _BVT33_N32K64_DUAL2_RATE_IDS)
+        or bool(getattr(p8_moe, "allow_dual2_w2", getattr(spec, "allow_dual2_w2", False)))
     )
     if allow_dual2_w1 and w1_sign_xor_mode != "pair_msb_swap":
         return None
@@ -907,18 +967,20 @@ def _inspect_bvt33_hyb_e4m3(
         )
 
     # Safety guard: never route dual-plane rates, distinct W1/W2 sign-XOR modes, or a separate
-    # W2 LUT into a single-plane-only megakernel; return None to fall back to 3-stage trellismx_p8.
+    # W2 LUT into a single-plane-only megakernel; return None to fall back to standalone decode.
     has_delta3 = bool((w1_rate_ids | w2_rate_ids) & _BVT33_N32K64_DUAL2_DELTA3_RATE_IDS)
     if allow_dual2_w1 or allow_dual2_w2:
         if not (compile_caps["has_allow_dual2_split"] or compile_caps["has_allow_dual2"]):
             return None
         if has_delta3 and not (
-            compile_caps["has_allow_dual2_split"] or compile_caps["has_allow_dual2_delta3"]
+            compile_caps["has_allow_dual2_hi_split"]
+            or compile_caps["has_allow_dual2_split"]
+            or compile_caps["has_allow_dual2_delta3"]
         ):
             return None
     if w1_sign_xor_mode != w2_sign_xor_mode and not compile_caps["has_w1_w2_sign_xor_mode"]:
         return None
-    if has_w2_lut and not compile_caps["has_w2_lut"]:
+    if has_w2_lut and not compile_caps["supports_runtime_w2_lut"]:
         return None
 
     meta: dict[str, object] = {
@@ -928,6 +990,8 @@ def _inspect_bvt33_hyb_e4m3(
         "w2_sign_xor_mode": w2_sign_xor_mode,
         "allow_dual2_w1": allow_dual2_w1,
         "allow_dual2_w2": allow_dual2_w2,
+        "allow_dual2_hi_w1": allow_dual2_hi_w1,
+        "allow_dual2_hi_w2": allow_dual2_hi_w2,
         "has_w2_lut": has_w2_lut,
         "apply_h128_in": True,
         "apply_h128_mid": apply_h128_mid,
@@ -983,8 +1047,11 @@ def _inspect_trellismx_p8(
 
     spec_fn = getattr(attachment, "program_spec", None)
     spec = spec_fn() if callable(spec_fn) else None
-    is_bvt33 = bool(getattr(spec, "is_bvt33_pair8k", False)) or bool(
-        getattr(p8_moe, "is_bvt33_pair8k", False)
+    is_bvt33 = (
+        bool(getattr(spec, "is_bvt_pair8k", False))
+        or bool(getattr(p8_moe, "is_bvt_pair8k", False))
+        or bool(getattr(spec, "is_bvt33_pair8k", False))
+        or bool(getattr(p8_moe, "is_bvt33_pair8k", False))
     )
     is_bvt32 = bool(getattr(spec, "is_bvt32", False)) or bool(
         getattr(p8_moe, "is_bvt32", False)
@@ -1342,7 +1409,7 @@ def inspect_persistent_decode_layer(
     if bvt33 is not None:
         bvt33_meta, bvt33_tensors, bvt33_attachment = bvt33
         inter_local = int(bvt33_attachment.contract.intermediate_size)
-        if int(bvt33_attachment.contract.num_experts) == num_experts and _b12x_decode_is_supported(
+        if int(bvt33_attachment.contract.num_experts) == num_experts and _bvt_decode_is_supported(
             dev,
             hidden_size=hidden_size,
             inter_local=inter_local,
@@ -1352,7 +1419,8 @@ def inspect_persistent_decode_layer(
             group_width=group_width,
             world_size=world_size,
             max_tokens=compile_max_tokens,
-            backend="bvt33",
+            backend="bvt",
+            fallback_backend="bvt33",
         ):
             spec = PersistentDecodeSpec(
                 backend="bvt33",
@@ -2972,6 +3040,7 @@ class PreparedPersistentDecodeLayer:
                         raw_spec
                         if (
                             getattr(raw_spec, "is_v9_e2m1", False)
+                            or getattr(raw_spec, "is_bvt_pair8k", False)
                             or getattr(raw_spec, "is_bvt33_pair8k", False)
                             or getattr(raw_spec, "is_bvt32", False)
                         )
@@ -3733,3 +3802,1113 @@ def link_persistent_decode_layers(
             local_scratch_pool=local_scratch_pool,
         )
     return any_persistent
+
+
+# ---------------------------------------------------------------------------
+# Standalone non-mHC single-launch BVT decode FFN megakernel (BvtDecodeFfnKernel)
+# ---------------------------------------------------------------------------
+
+
+def _b12x_bvt_decode_ffn_exports():
+    """Return BVT non-mHC FFN megakernel exports from ``b12x.decode``, or None."""
+    exports = _b12x_bvt_decode_exports()
+    if exports is None:
+        return None
+    layer_cls, compile_fn, init_fn, layout_fn = exports
+    if not _bvt33_compile_capabilities(compile_fn)["has_use_mhc"]:
+        return None
+    ffn_cls = (
+        None
+        if layer_cls is None
+        else (
+            getattr(_b12x_decode, "BvtDecodeFfnKernel", None)
+            or getattr(_b12x_decode, "Bvt33DecodeFfnKernel", None)
+            or layer_cls
+        )
+    )
+    return (ffn_cls, compile_fn, init_fn, layout_fn)
+
+
+def bvt_decode_ffn_min_all_reduce_tokens(
+    decode_rows: int,
+    world_size: int,
+    *,
+    max_tokens_cap: int = GB202_MID_M_MAX_TOKENS,
+) -> int:
+    """Return minimum one-shot all-reduce token capacity for 4-bank BVT FFN Lamport isolation.
+
+    With four Lamport banks, bank 0 remains exclusively reserved for standard
+    ``PreparedAllReduce`` / ``PreparedAllReduceRMSNorm`` while ``BvtDecodeFfnKernel``
+    rotates across banks ``{1, 2, 3}`` without cross-protocol buffer collision.
+    """
+    ws = int(world_size)
+    rows = int(decode_rows)
+    cap = min(int(max_tokens_cap), GB202_MID_M_MAX_TOKENS)
+    if ws not in (2, 3, 4) or rows <= 0 or cap <= 0:
+        return 0
+    bucket = compile_max_tokens_bucket(min(rows, cap), ws)
+    mlp_transport, _ = resolve_tile_ar_transport(bucket, ws, wire_mode="bf16", kind="mlp")
+    regions_per_bank = 2 if mlp_transport == "rsag" else 1
+    return _LAMPORT_MAX_BANKS * regions_per_bank * bucket
+
+
+@dataclass(frozen=True, kw_only=True)
+class BvtDecodeFfnPlanQuery:
+    """Immutable specialization query for a standalone non-mHC BVT decode FFN plan."""
+
+    hidden_size: int
+    inter_local: int
+    experts: int
+    top_k: int
+    shared_inter: int
+    world_size: int
+    max_tokens: int
+    wire_mode: str
+    mlp_transport: str
+    score_func: str
+    renormalize: bool
+    has_correction_bias: bool
+    has_valid_tokens: bool
+    bias_is_bf16: bool
+    swiglu_limit: float | None
+    num_banks: int
+    bvt_tile_layout: str
+    bvt_sign_xor_mode: str
+    bvt_w1_sign_xor_mode: str
+    bvt_w2_sign_xor_mode: str
+    bvt_allow_dual2_w1: bool
+    bvt_allow_dual2_w2: bool
+    bvt_allow_dual2_hi_w1: bool
+    bvt_allow_dual2_hi_w2: bool
+    bvt_has_w2_lut: bool
+    bvt_apply_h128_mid: bool
+    bvt_lut_entries: int
+    bvt_rate_k_step: tuple[int, ...]
+    bvt_rate_s_bits: tuple[int, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class BvtDecodeFfnPlanConfig:
+    """Execution configuration for a standalone non-mHC BVT decode FFN plan."""
+
+    transport: str = "bypass"
+    use_pdl: bool = True
+
+
+_BVT_FFN_PLAN_KNOBS = (
+    Knob(name="transport", values=("bypass", "oneshot", "rsag"), binding=ParameterBinding.COMPILE),
+    Knob(name="use_pdl", values=(True, False), binding=ParameterBinding.COMPILE),
+)
+
+
+def _encode_bvt_ffn_query(query: BvtDecodeFfnPlanQuery) -> dict[str, object]:
+    return {f.name: getattr(query, f.name) for f in fields(BvtDecodeFfnPlanQuery)}
+
+
+def _encode_bvt_ffn_config(config: BvtDecodeFfnPlanConfig) -> dict[str, object]:
+    return {"transport": str(config.transport), "use_pdl": bool(config.use_pdl)}
+
+
+def _decode_bvt_ffn_config(payload: FrozenMapping) -> BvtDecodeFfnPlanConfig:
+    return BvtDecodeFfnPlanConfig(
+        transport=str(payload["transport"]),
+        use_pdl=bool(payload["use_pdl"]),
+    )
+
+
+def _validate_bvt_ffn_query(query, _device=None) -> None:
+    if not isinstance(query, BvtDecodeFfnPlanQuery):
+        raise TypeError("query must be a BvtDecodeFfnPlanQuery")
+    if query.world_size not in (1, 2, 3, 4):
+        raise ValueError(f"unsupported BVT decode FFN world_size {query.world_size}")
+    if query.mlp_transport not in ("bypass", "oneshot", "rsag"):
+        raise ValueError(f"invalid BVT decode FFN mlp_transport {query.mlp_transport!r}")
+    if query.world_size == 1 and query.mlp_transport != "bypass":
+        raise ValueError("world_size==1 requires mlp_transport='bypass'")
+    if query.world_size > 1 and query.mlp_transport == "bypass":
+        raise ValueError("world_size>1 cannot use mlp_transport='bypass'")
+    if not 1 <= query.max_tokens <= GB202_MID_M_MAX_TOKENS:
+        raise ValueError(f"max_tokens {query.max_tokens} out of [1, {GB202_MID_M_MAX_TOKENS}]")
+    if query.hidden_size <= 0 or query.hidden_size % 256 != 0:
+        raise ValueError(f"BVT decode FFN requires hidden_size % 256 == 0, got {query.hidden_size}")
+    if query.inter_local < 64 or query.inter_local % 64 != 0:
+        raise ValueError(f"BVT decode FFN requires inter_local % 64 == 0 >= 64, got {query.inter_local}")
+    if query.bvt_tile_layout != "hyb_n32k64":
+        raise ValueError(f"BVT decode FFN requires bvt_tile_layout='hyb_n32k64', got {query.bvt_tile_layout!r}")
+    if (
+        query.bvt_sign_xor_mode not in _BVT33_HYB_SIGN_XOR_MODES
+        or query.bvt_w1_sign_xor_mode not in _BVT33_HYB_SIGN_XOR_MODES
+        or query.bvt_w2_sign_xor_mode not in _BVT33_HYB_SIGN_XOR_MODES
+    ):
+        raise ValueError("BVT decode FFN requires supported sign_xor_mode values")
+    if (query.bvt_allow_dual2_w1 or query.bvt_allow_dual2_hi_w1) and query.bvt_w1_sign_xor_mode != "pair_msb_swap":
+        raise ValueError("BVT decode FFN dual-plane W1 requires bvt_w1_sign_xor_mode='pair_msb_swap'")
+    if (query.bvt_allow_dual2_w2 or query.bvt_allow_dual2_hi_w2) and query.bvt_w2_sign_xor_mode != "pair_msb_swap":
+        raise ValueError("BVT decode FFN dual-plane W2 requires bvt_w2_sign_xor_mode='pair_msb_swap'")
+    if int(query.bvt_lut_entries) != 4096:
+        raise ValueError(f"BVT decode FFN requires bvt_lut_entries=4096, got {query.bvt_lut_entries}")
+    if tuple(int(x) for x in query.bvt_rate_k_step) != _BVT33_N32K64_RATE_K_STEP:
+        raise ValueError(f"BVT decode FFN requires bvt_rate_k_step={_BVT33_N32K64_RATE_K_STEP}")
+    _pack_bvt33_rate_s_bits(
+        tuple(int(x) for x in query.bvt_rate_s_bits),
+        tuple(int(x) for x in query.bvt_rate_k_step),
+    )
+
+
+def _validate_bvt_ffn_config(query, config, _device=None) -> None:
+    if not isinstance(config, BvtDecodeFfnPlanConfig):
+        raise TypeError("config must be a BvtDecodeFfnPlanConfig")
+    if config.transport not in ("bypass", "oneshot", "rsag"):
+        raise ValueError(f"invalid BVT decode FFN transport {config.transport!r}")
+    if query.world_size == 1 and config.transport != "bypass":
+        raise ValueError("world_size==1 requires transport='bypass'")
+    if query.world_size > 1 and config.transport == "bypass":
+        raise ValueError("world_size>1 cannot use transport='bypass'")
+
+
+def _default_bvt_ffn_config(query: BvtDecodeFfnPlanQuery, _device=None) -> BvtDecodeFfnPlanConfig:
+    bucket_m = compile_max_tokens_bucket(query.max_tokens, query.world_size)
+    transport, _ = resolve_tile_ar_transport(
+        bucket_m, query.world_size, wire_mode=query.wire_mode, kind="mlp"
+    )
+    return BvtDecodeFfnPlanConfig(transport=transport, use_pdl=True)
+
+
+def _bvt_ffn_parameter_space(query: BvtDecodeFfnPlanQuery, device=None) -> ParameterSpace:
+    cfg = _default_bvt_ffn_config(query, device)
+    return ParameterSpace.create(
+        _BVT_FFN_PLAN_KNOBS,
+        values={"transport": (cfg.transport,), "use_pdl": (cfg.use_pdl,)},
+    )
+
+
+BVT_DECODE_FFN_TUNING = TuningContract(
+    component_id="decode.bvt_ffn",
+    query_schema_version=1,
+    config_schema_version=1,
+    query_fields=frozenset(f.name for f in fields(BvtDecodeFfnPlanQuery)),
+    config_fields=frozenset(f.name for f in fields(BvtDecodeFfnPlanConfig)),
+    encode_query=_encode_bvt_ffn_query,
+    encode_config=_encode_bvt_ffn_config,
+    decode_config=_decode_bvt_ffn_config,
+    validate_query=_validate_bvt_ffn_query,
+    validate_config=_validate_bvt_ffn_config,
+    default_config=_default_bvt_ffn_config,
+    knobs=_BVT_FFN_PLAN_KNOBS,
+    parameters=_bvt_ffn_parameter_space,
+)
+
+
+@dataclass(frozen=True)
+class BvtDecodeFfnSpec:
+    """Validated static specification for a standalone non-mHC BVT decode FFN layer."""
+
+    device: torch.device
+    hidden_size: int
+    inter_local: int
+    experts: int
+    top_k: int
+    shared_inter: int
+    world_size: int
+    rank: int
+    max_tokens: int
+    compile_max_tokens: int
+    mlp_transport: str
+    wire_mode: str
+    num_banks: int
+    shard_packs: int
+    bias_is_bf16: bool
+    score_func: str
+    renormalize: bool
+    routed_scaling_factor: float
+    swiglu_limit: float | None
+    has_correction_bias: bool
+    has_valid_tokens: bool
+    bvt_tile_layout: str
+    bvt_sign_xor_mode: str
+    bvt_w1_sign_xor_mode: str
+    bvt_w2_sign_xor_mode: str
+    bvt_allow_dual2_w1: bool
+    bvt_allow_dual2_w2: bool
+    bvt_allow_dual2_hi_w1: bool
+    bvt_allow_dual2_hi_w2: bool
+    bvt_has_w2_lut: bool
+    bvt_apply_h128_in: bool
+    bvt_apply_h128_mid: bool
+    bvt_lut_entries: int
+    bvt_rate_k_step: tuple[int, ...]
+    bvt_rate_s_bits: tuple[int, ...]
+    bvt_rate_s_bits_packed: int
+
+
+def _check_ffn_channel_eligibility(
+    runtime,
+    *,
+    world_size: int,
+    rank: int,
+    max_tokens: int,
+    hidden_size: int,
+    wire_mode: str,
+) -> tuple[str, str, int, int] | None:
+    """Validate 4-bank Lamport channel isolation for standalone ``BvtDecodeFfnKernel``."""
+    if world_size == 1:
+        return ("bypass", "bf16", 1, 0)
+    if runtime is None or collectives._roce(runtime):
+        return None
+    channel = _resolve_oneshot_channel(runtime)
+    if channel is None:
+        return None
+    if int(getattr(channel, "world_size", -1)) != world_size or int(getattr(channel, "rank", -1)) != rank:
+        return None
+    ext = getattr(channel, "_ext", None)
+    ptr = getattr(channel, "_ptr", None)
+    if ext is None or ptr is None:
+        return None
+    try:
+        state = ext._state(ptr)
+    except Exception:
+        return None
+    if (
+        getattr(state, "eager_tables", None) is None
+        or getattr(state, "eager_buffer_bytes", None) is None
+        or int(getattr(state, "plain_payload_ready_region_packs", 0)) <= 0
+    ):
+        return None
+    shard_packs = int(state.eager_buffer_bytes) // 16
+    if shard_packs <= 0:
+        return None
+    try:
+        mlp_transport, eff_wire = resolve_tile_ar_transport(
+            max_tokens, world_size, wire_mode=wire_mode, kind="mlp"
+        )
+        num_banks, _bank_stride, _ag_off = tile_ar_bank_geometry(
+            max_tokens,
+            hidden_size,
+            shard_packs,
+            two_shot=(mlp_transport == "rsag"),
+            max_banks=_LAMPORT_MAX_BANKS,
+        )
+    except Exception:
+        return None
+    # Require 4 banks so bank 0 stays exclusively reserved for standard PreparedAllReduce /
+    # PreparedAllReduceRMSNorm while BvtDecodeFfnKernel rotates across banks {1, 2, 3}.
+    if num_banks != _LAMPORT_MAX_BANKS:
+        return None
+    return (mlp_transport, eff_wire, int(num_banks), int(shard_packs))
+
+
+def inspect_bvt_decode_ffn(
+    router: torch.Tensor,
+    experts,
+    *,
+    shared=None,
+    correction: torch.Tensor | None = None,
+    tokens: int,
+    hidden_size: int,
+    top_k: int,
+    score_func: str,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    swiglu_limit: float | None = None,
+    world_size: int,
+    rank: int,
+    mode: str,
+    runtime,
+    device: torch.device,
+    max_tokens_cap: int = GB202_MID_M_MAX_TOKENS,
+    wire_mode: str = "bf16",
+    has_valid_tokens: bool = False,
+) -> tuple[BvtDecodeFfnSpec, dict[str, torch.Tensor | None], object] | None:
+    """Validate eligibility for single-launch non-mHC ``BvtDecodeFfnKernel`` decode, or return None."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or mode != "decode" or wire_mode != "bf16":
+        return None
+    tokens = int(tokens)
+    cap = min(int(max_tokens_cap), GB202_MID_M_MAX_TOKENS)
+    if tokens <= 0 or tokens > cap:
+        return None
+    world_size = int(world_size)
+    rank = int(rank)
+    if world_size not in (1, 2, 3, 4) or not (0 <= rank < world_size):
+        return None
+    if score_func not in ("sigmoid", "softmax", "sqrtsoftplus"):
+        return None
+    if _b12x_bvt_decode_ffn_exports() is None:
+        return None
+    try:
+        if int(get_active_sm_count(dev)) <= 0:
+            return None
+    except Exception:
+        return None
+    if experts is None or bool(getattr(experts, "_is_offloaded_layer_scales", False)):
+        return None
+
+    compile_max_tokens = compile_max_tokens_bucket(tokens, world_size)
+    ch_info = _check_ffn_channel_eligibility(
+        runtime,
+        world_size=world_size,
+        rank=rank,
+        max_tokens=compile_max_tokens,
+        hidden_size=int(hidden_size),
+        wire_mode=wire_mode,
+    )
+    if ch_info is None:
+        return None
+    mlp_transport, eff_wire, num_banks, shard_packs = ch_info
+
+    if (
+        not isinstance(router, torch.Tensor)
+        or not router.is_cuda
+        or router.device != dev
+        or router.dtype != torch.bfloat16
+        or router.ndim != 2
+        or int(router.shape[1]) != int(hidden_size)
+        or not router.is_contiguous()
+    ):
+        return None
+    num_experts = int(router.shape[0])
+
+    bias_is_bf16 = False
+    if correction is not None:
+        if (
+            not isinstance(correction, torch.Tensor)
+            or not correction.is_cuda
+            or correction.device != dev
+            or correction.dtype not in (torch.float32, torch.bfloat16)
+            or tuple(correction.shape) != (num_experts,)
+            or not correction.is_contiguous()
+        ):
+            return None
+        bias_is_bf16 = correction.dtype == torch.bfloat16
+
+    if shared is None:
+        shared_inter = 0
+        sh_gu_w = sh_gu_s = sh_down_w = sh_down_s = None
+    else:
+        if not isinstance(shared, MLPWeights):
+            return None
+        gu = shared.gate_up
+        dn = shared.down
+        if not (isinstance(gu, MXFP8LinearWeight) and isinstance(dn, MXFP8LinearWeight)):
+            return None
+        shared_inter = int(dn.in_features)
+        if (
+            shared_inter <= 0
+            or shared_inter % 64 != 0
+            or int(gu.in_features) != int(hidden_size)
+            or int(gu.padded_in_features) != int(hidden_size)
+            or int(gu.out_features) != 2 * shared_inter
+            or int(dn.out_features) != int(hidden_size)
+            or int(dn.padded_in_features) != shared_inter
+        ):
+            return None
+        sh_gu_w = gu.weight.values
+        sh_gu_s = gu.weight.scale_mma
+        sh_down_w = dn.weight.values
+        sh_down_s = dn.weight.scale_mma
+        if (
+            not sh_gu_w.is_cuda
+            or not sh_down_w.is_cuda
+            or sh_gu_w.device != dev
+            or sh_down_w.device != dev
+            or sh_gu_w.dtype != torch.float8_e4m3fn
+            or sh_down_w.dtype != torch.float8_e4m3fn
+            or tuple(sh_gu_w.shape) != (2 * shared_inter, int(hidden_size))
+            or tuple(sh_down_w.shape) != (int(hidden_size), shared_inter)
+            or not sh_gu_w.is_contiguous()
+            or not sh_down_w.is_contiguous()
+            or not _is_physical_scale_mma(
+                sh_gu_s,
+                expected_rows=2 * shared_inter,
+                expected_cols=int(hidden_size),
+                expected_groups=1,
+                device=dev,
+            )
+            or not _is_physical_scale_mma(
+                sh_down_s,
+                expected_rows=int(hidden_size),
+                expected_cols=shared_inter,
+                expected_groups=1,
+                device=dev,
+            )
+        ):
+            return None
+
+    bvt = _inspect_bvt33_hyb_e4m3(
+        experts,
+        tokens=tokens,
+        hidden_size=int(hidden_size),
+        top_k=int(top_k),
+        device=dev,
+    )
+    if bvt is None:
+        return None
+    bvt_meta, bvt_tensors, attachment = bvt
+    inter_local = int(attachment.contract.intermediate_size)
+    if int(attachment.contract.num_experts) != num_experts:
+        return None
+    if not _bvt_decode_is_supported(
+        dev,
+        hidden_size=int(hidden_size),
+        inter_local=inter_local,
+        experts=num_experts,
+        top_k=int(top_k),
+        shared_inter=shared_inter,
+        world_size=world_size,
+        max_tokens=compile_max_tokens,
+        backend="bvt_ffn",
+        fallback_backend="bvt33_ffn",
+    ):
+        return None
+
+    spec = BvtDecodeFfnSpec(
+        device=dev,
+        hidden_size=int(hidden_size),
+        inter_local=inter_local,
+        experts=num_experts,
+        top_k=int(top_k),
+        shared_inter=shared_inter,
+        world_size=world_size,
+        rank=rank,
+        max_tokens=tokens,
+        compile_max_tokens=compile_max_tokens,
+        mlp_transport=mlp_transport,
+        wire_mode=eff_wire,
+        num_banks=num_banks,
+        shard_packs=shard_packs,
+        bias_is_bf16=bias_is_bf16,
+        score_func=str(score_func),
+        renormalize=bool(renormalize),
+        routed_scaling_factor=float(routed_scaling_factor),
+        swiglu_limit=None if swiglu_limit is None else float(swiglu_limit),
+        has_correction_bias=correction is not None,
+        has_valid_tokens=bool(has_valid_tokens),
+        bvt_tile_layout=str(bvt_meta["tile_layout"]),
+        bvt_sign_xor_mode=str(bvt_meta["sign_xor_mode"]),
+        bvt_w1_sign_xor_mode=str(bvt_meta["w1_sign_xor_mode"]),
+        bvt_w2_sign_xor_mode=str(bvt_meta["w2_sign_xor_mode"]),
+        bvt_allow_dual2_w1=bool(bvt_meta["allow_dual2_w1"]),
+        bvt_allow_dual2_w2=bool(bvt_meta["allow_dual2_w2"]),
+        bvt_allow_dual2_hi_w1=bool(bvt_meta["allow_dual2_hi_w1"]),
+        bvt_allow_dual2_hi_w2=bool(bvt_meta["allow_dual2_hi_w2"]),
+        bvt_has_w2_lut=bool(bvt_meta["has_w2_lut"]),
+        bvt_apply_h128_in=bool(bvt_meta["apply_h128_in"]),
+        bvt_apply_h128_mid=bool(bvt_meta["apply_h128_mid"]),
+        bvt_lut_entries=int(bvt_meta["lut_entries"]),
+        bvt_rate_k_step=tuple(bvt_meta["rate_k_step"]),
+        bvt_rate_s_bits=tuple(bvt_meta["rate_s_bits"]),
+        bvt_rate_s_bits_packed=int(bvt_meta["rate_s_bits_packed"]),
+    )
+    tensors: dict[str, torch.Tensor | None] = {
+        "router_w": router,
+        "correction_bias": correction,
+        "sh_gu_w": sh_gu_w,
+        "sh_gu_s": sh_gu_s,
+        "sh_down_w": sh_down_w,
+        "sh_down_s": sh_down_s,
+        "w1_codes": bvt_tensors["w1_codes"],
+        "w1_offsets": bvt_tensors["w1_offsets"],
+        "w1_rates": bvt_tensors["w1_rates"],
+        "w1_scales": bvt_tensors["w1_scales"],
+        "w2_codes": bvt_tensors["w2_codes"],
+        "w2_offsets": bvt_tensors["w2_offsets"],
+        "w2_rates": bvt_tensors["w2_rates"],
+        "w2_scales": bvt_tensors["w2_scales"],
+        "lut_u16": bvt_tensors["lut_u16"],
+        "w2_lut_u16": bvt_tensors.get("w2_lut_u16"),
+    }
+    return (spec, tensors, attachment)
+
+
+def _compute_bvt_ffn_scratch_layout(spec: BvtDecodeFfnSpec):
+    exports = _b12x_bvt_decode_ffn_exports()
+    if exports is None:
+        raise RuntimeError("BvtDecodeFfnKernel(use_mhc=False) requires b12x.decode BVT decode exports")
+    ffn_cls, _compile_fn, _init_fn, layout_fn = exports
+    if ffn_cls is not None:
+        extra_bvt_kw = _bvt33_extra_compile_kwargs(
+            ffn_cls,
+            w1_sign_xor_mode=spec.bvt_w1_sign_xor_mode,
+            w2_sign_xor_mode=spec.bvt_w2_sign_xor_mode,
+            allow_dual2_w1=spec.bvt_allow_dual2_w1,
+            allow_dual2_w2=spec.bvt_allow_dual2_w2,
+            allow_dual2_hi_w1=spec.bvt_allow_dual2_hi_w1,
+            allow_dual2_hi_w2=spec.bvt_allow_dual2_hi_w2,
+            has_w2_lut=spec.bvt_has_w2_lut,
+        )
+        return ffn_cls(
+            hidden_size=spec.hidden_size,
+            inter_local=spec.inter_local,
+            experts=spec.experts,
+            top_k=spec.top_k,
+            shared_inter=spec.shared_inter,
+            world_size=spec.world_size,
+            rank=0,
+            max_tokens=spec.compile_max_tokens,
+            tile_layout=spec.bvt_tile_layout,
+            sign_xor_mode=spec.bvt_sign_xor_mode,
+            lut_entries=spec.bvt_lut_entries,
+            apply_h128_in=spec.bvt_apply_h128_in,
+            apply_h128_mid=spec.bvt_apply_h128_mid,
+            rate_k_step=spec.bvt_rate_k_step,
+            rate_s_bits=spec.bvt_rate_s_bits,
+            rate_s_bits_packed=spec.bvt_rate_s_bits_packed,
+            transport=spec.mlp_transport,
+            mlp_transport=spec.mlp_transport,
+            wire_mode=spec.wire_mode,
+            epilogue_mode=EPILOGUE_POST_ONLY,
+            has_attn_fn=False,
+            run_ffn_fn=False,
+            write_stream_mean=False,
+            has_token_scale=False,
+            fuse_inv_rope=False,
+            score_func=spec.score_func,
+            renormalize=spec.renormalize,
+            has_correction_bias=spec.has_correction_bias,
+            has_image_bias=False,
+            has_valid_tokens=spec.has_valid_tokens,
+            bias_is_bf16=spec.bias_is_bf16,
+            swiglu_limit=spec.swiglu_limit,
+            emit_next_mxfp8=False,
+            num_banks=spec.num_banks,
+            use_mhc=False,
+            **extra_bvt_kw,
+        ).scratch_layout()
+    if callable(layout_fn):
+        return layout_fn(
+            max_tokens=spec.compile_max_tokens,
+            hidden_size=spec.hidden_size,
+            inter_local=spec.inter_local,
+            experts=spec.experts,
+            top_k=spec.top_k,
+            shared_inter=spec.shared_inter,
+            world_size=spec.world_size,
+            transport=spec.mlp_transport,
+            mlp_transport=spec.mlp_transport,
+            wire_mode=spec.wire_mode,
+            has_attn_fn=False,
+            run_ffn_fn=False,
+            num_banks=spec.num_banks,
+        )
+    raise RuntimeError("b12x.decode lacks BvtDecodeFfnKernel scratch layout provider")
+
+
+@torch.library.custom_op(
+    "flare::persistent_bvt_decode_ffn",
+    mutates_args=("scratch", "work_scratch", "residual"),
+)
+def _persistent_bvt_decode_ffn_op(
+    normalized: torch.Tensor,
+    residual: torch.Tensor,
+    num_valid_tokens: torch.Tensor | None,
+    scratch: torch.Tensor,
+    work_scratch: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    del dependencies
+    owner = _BVT_DECODE_FFN_OWNERS[int(handle)]
+    owner.run_eager(
+        normalized=normalized,
+        residual=residual,
+        num_valid_tokens=num_valid_tokens,
+        scratch=scratch,
+        work_scratch=work_scratch,
+    )
+
+
+@_persistent_bvt_decode_ffn_op.register_fake
+def _fake_persistent_bvt_decode_ffn_op(
+    normalized,
+    residual,
+    num_valid_tokens,
+    scratch,
+    work_scratch,
+    dependencies,
+    handle,
+):
+    pass
+
+
+class PreparedBvtDecodeFfn:
+    """Single-launch SM120 persistent BVT FFN megakernel for standard single-stream residuals.
+
+    Fuses router projection, top-k gating, MXFP8 shared expert, BVT routed experts,
+    overlapped 4-bank tile PCIe AllReduce, and in-place BF16 residual addition into
+    one launch via ``BvtDecodeFfnKernel(use_mhc=False, ffn_only=True)``.
+    """
+
+    def __init__(
+        self,
+        spec: BvtDecodeFfnSpec,
+        tensors: dict[str, torch.Tensor | None],
+        *,
+        runtime,
+        p8_attachment=None,
+    ) -> None:
+        self.spec = spec
+        self.device = spec.device
+        self.hidden_size = spec.hidden_size
+        self.inter_local = spec.inter_local
+        self.experts = spec.experts
+        self.top_k = spec.top_k
+        self.shared_inter = spec.shared_inter
+        self.world_size = spec.world_size
+        self.rank = spec.rank
+        self.max_tokens = spec.max_tokens
+        self.compile_max_tokens = int(spec.compile_max_tokens)
+        self.mlp_transport = spec.mlp_transport
+        self.wire_mode = spec.wire_mode
+        self.num_banks = spec.num_banks
+        self.shard_packs = spec.shard_packs
+        self.bias_is_bf16 = spec.bias_is_bf16
+        self.score_func = spec.score_func
+        self.renormalize = spec.renormalize
+        self.routed_scaling_factor = spec.routed_scaling_factor
+        self.swiglu_limit = spec.swiglu_limit
+        self.has_correction_bias = spec.has_correction_bias
+        self.has_valid_tokens = spec.has_valid_tokens
+        self.bvt_tile_layout = spec.bvt_tile_layout
+        self.bvt_sign_xor_mode = spec.bvt_sign_xor_mode
+        self.bvt_w1_sign_xor_mode = spec.bvt_w1_sign_xor_mode
+        self.bvt_w2_sign_xor_mode = spec.bvt_w2_sign_xor_mode
+        self.bvt_allow_dual2_w1 = spec.bvt_allow_dual2_w1
+        self.bvt_allow_dual2_w2 = spec.bvt_allow_dual2_w2
+        self.bvt_allow_dual2_hi_w1 = spec.bvt_allow_dual2_hi_w1
+        self.bvt_allow_dual2_hi_w2 = spec.bvt_allow_dual2_hi_w2
+        self.bvt_has_w2_lut = spec.bvt_has_w2_lut
+        self.bvt_apply_h128_in = spec.bvt_apply_h128_in
+        self.bvt_apply_h128_mid = spec.bvt_apply_h128_mid
+        self.bvt_lut_entries = spec.bvt_lut_entries
+        self.bvt_rate_k_step = spec.bvt_rate_k_step
+        self.bvt_rate_s_bits = spec.bvt_rate_s_bits
+        self.bvt_rate_s_bits_packed = spec.bvt_rate_s_bits_packed
+
+        self.router_w = tensors["router_w"]
+        self.correction_bias = tensors["correction_bias"]
+        self.sh_gu_w = tensors["sh_gu_w"]
+        self.sh_gu_s = tensors["sh_gu_s"]
+        self.sh_down_w = tensors["sh_down_w"]
+        self.sh_down_s = tensors["sh_down_s"]
+        self.w1_codes = tensors["w1_codes"]
+        self.w1_offsets = tensors["w1_offsets"]
+        self.w1_rates = tensors["w1_rates"]
+        self.w1_scales = tensors["w1_scales"]
+        self.w2_codes = tensors["w2_codes"]
+        self.w2_offsets = tensors["w2_offsets"]
+        self.w2_rates = tensors["w2_rates"]
+        self.w2_scales = tensors["w2_scales"]
+        self.lut_u16 = tensors["lut_u16"]
+        self.w2_lut_u16 = tensors.get("w2_lut_u16")
+
+        for t in (
+            self.router_w,
+            self.correction_bias,
+            self.sh_gu_w,
+            self.sh_gu_s,
+            self.sh_down_w,
+            self.sh_down_s,
+            self.w1_codes,
+            self.w1_offsets,
+            self.w1_rates,
+            self.w1_scales,
+            self.w2_codes,
+            self.w2_offsets,
+            self.w2_rates,
+            self.w2_scales,
+            self.lut_u16,
+            self.w2_lut_u16,
+        ):
+            if t is not None:
+                record_numeric_tensor(t)
+
+        self.runtime = runtime
+        self._p8_attachment = p8_attachment
+        self.plan: Plan | None = None
+        self._declared = False
+        self._runners: dict[tuple[bool, int], object] = {}
+        self.layout = _compute_bvt_ffn_scratch_layout(self.spec)
+        self.scratch: torch.Tensor | None = None
+        self.work_scratch_nbytes: int = 0
+        self._l2_configured_key: tuple[int, int, int] | None = None
+
+        self.handle = next(_PERSISTENT_DECODE_HANDLES)
+        _BVT_DECODE_FFN_OWNERS[self.handle] = self
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["runtime"] = None
+        state["_p8_attachment"] = None
+        state["plan"] = None
+        state["_runners"] = {}
+        state["_l2_configured_key"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+    def _lamport_phases(self) -> tuple[tuple[bool, int], ...]:
+        return ((False, 0),) if self.world_size == 1 else ((False, 0), (True, 0), (True, 1))
+
+    def _compile_kwargs(
+        self, cfg: BvtDecodeFfnPlanConfig, *, device_slot_selection: bool, slot_bias: int
+    ) -> dict[str, object]:
+        exports = _b12x_bvt_decode_ffn_exports()
+        compile_fn = exports[1] if exports is not None else None
+        extra_bvt_kw = _bvt33_extra_compile_kwargs(
+            compile_fn,
+            w1_sign_xor_mode=self.bvt_w1_sign_xor_mode,
+            w2_sign_xor_mode=self.bvt_w2_sign_xor_mode,
+            allow_dual2_w1=self.bvt_allow_dual2_w1,
+            allow_dual2_w2=self.bvt_allow_dual2_w2,
+            allow_dual2_hi_w1=self.bvt_allow_dual2_hi_w1,
+            allow_dual2_hi_w2=self.bvt_allow_dual2_hi_w2,
+            has_w2_lut=self.bvt_has_w2_lut,
+        )
+        return {
+            "hidden_size": self.hidden_size,
+            "inter_local": self.inter_local,
+            "experts": self.experts,
+            "top_k": self.top_k,
+            "shared_inter": self.shared_inter,
+            "world_size": self.world_size,
+            "rank": self.rank,
+            "max_tokens": self.compile_max_tokens,
+            "tile_layout": self.bvt_tile_layout,
+            "sign_xor_mode": self.bvt_sign_xor_mode,
+            "lut_entries": self.bvt_lut_entries,
+            "apply_h128_in": self.bvt_apply_h128_in,
+            "apply_h128_mid": self.bvt_apply_h128_mid,
+            "rate_k_step": self.bvt_rate_k_step,
+            "rate_s_bits": self.bvt_rate_s_bits,
+            "rate_s_bits_packed": self.bvt_rate_s_bits_packed,
+            "transport": cfg.transport,
+            "mlp_transport": cfg.transport,
+            "wire_mode": self.wire_mode,
+            "epilogue_mode": EPILOGUE_POST_ONLY,
+            "has_attn_fn": False,
+            "run_ffn_fn": False,
+            "write_stream_mean": False,
+            "has_token_scale": False,
+            "fuse_inv_rope": False,
+            "score_func": self.score_func,
+            "renormalize": self.renormalize,
+            "has_correction_bias": self.has_correction_bias,
+            "has_image_bias": False,
+            "has_valid_tokens": self.has_valid_tokens,
+            "bias_is_bf16": self.bias_is_bf16,
+            "swiglu_limit": self.swiglu_limit,
+            "emit_next_mxfp8": False,
+            "device_slot_selection": bool(device_slot_selection),
+            "slot_bias": int(slot_bias) & 1 if device_slot_selection else 0,
+            "num_banks": self.num_banks,
+            "ffn_only": True,
+            "use_mhc": False,
+            "use_pdl": bool(cfg.use_pdl),
+            **extra_bvt_kw,
+        }
+
+    def declare_plans(
+        self,
+        session,
+        *,
+        workspace,
+        name: str,
+        local_scratch_pool: dict[tuple, torch.Tensor] | None = None,
+    ) -> None:
+        """Declare compile jobs and persistent sync memory on ``PreparationSession``."""
+        if self._declared:
+            return
+        self._declared = True
+        self.scratch = _allocate_persistent_scratch(
+            "bvt33", self.layout, self.device, local_pool=local_scratch_pool
+        )
+        p8_att = self._p8_attachment
+        query = BvtDecodeFfnPlanQuery(
+            hidden_size=self.hidden_size,
+            inter_local=self.inter_local,
+            experts=self.experts,
+            top_k=self.top_k,
+            shared_inter=self.shared_inter,
+            world_size=self.world_size,
+            max_tokens=self.compile_max_tokens,
+            wire_mode=self.wire_mode,
+            mlp_transport=self.mlp_transport,
+            score_func=self.score_func,
+            renormalize=self.renormalize,
+            has_correction_bias=self.has_correction_bias,
+            has_valid_tokens=self.has_valid_tokens,
+            bias_is_bf16=self.bias_is_bf16,
+            swiglu_limit=self.swiglu_limit,
+            num_banks=self.num_banks,
+            bvt_tile_layout=self.bvt_tile_layout,
+            bvt_sign_xor_mode=self.bvt_sign_xor_mode,
+            bvt_w1_sign_xor_mode=self.bvt_w1_sign_xor_mode,
+            bvt_w2_sign_xor_mode=self.bvt_w2_sign_xor_mode,
+            bvt_allow_dual2_w1=self.bvt_allow_dual2_w1,
+            bvt_allow_dual2_w2=self.bvt_allow_dual2_w2,
+            bvt_allow_dual2_hi_w1=self.bvt_allow_dual2_hi_w1,
+            bvt_allow_dual2_hi_w2=self.bvt_allow_dual2_hi_w2,
+            bvt_has_w2_lut=self.bvt_has_w2_lut,
+            bvt_apply_h128_mid=self.bvt_apply_h128_mid,
+            bvt_lut_entries=self.bvt_lut_entries,
+            bvt_rate_k_step=self.bvt_rate_k_step,
+            bvt_rate_s_bits=self.bvt_rate_s_bits,
+        )
+        fixed_cfg = BvtDecodeFfnPlanConfig(transport=self.mlp_transport, use_pdl=True)
+        phases = self._lamport_phases()
+        scratch_key = (
+            "decode.persistent_scratch",
+            self.device.index,
+            _scratch_layout_key("bvt33", self.layout),
+        )
+        scratch_bytes = int(self.layout.sync_bytes)
+
+        def _compile_jobs(cfg: BvtDecodeFfnPlanConfig, _device) -> tuple[CompileJob, ...]:
+            exports = _b12x_bvt_decode_ffn_exports()
+            if exports is None:
+                raise RuntimeError("BvtDecodeFfnKernel(use_mhc=False) requires b12x.decode BVT exports")
+            _, compile_fn, _, _ = exports
+            mod_name = getattr(compile_fn, "__module__", "")
+            qual_name = getattr(compile_fn, "__qualname__", "")
+            factory_target = (
+                f"{mod_name}:{qual_name}"
+                if mod_name and qual_name and "<locals>" not in qual_name
+                else "b12x.decode:compile_bvt_decode_layer"
+            )
+            kw = self._compile_kwargs(cfg, device_slot_selection=True, slot_bias=0)
+            kw["rank"] = 0
+            return (CompileJob.create(factory_target, CompileJob.DEVICE_ORDINAL, **kw),)
+
+        def _memory_requirements(_cfg: BvtDecodeFfnPlanConfig, _device) -> MemoryRequirements:
+            persistent_entries = [PersistentMemory(scratch_key, scratch_bytes, scratch_bytes)]
+            if p8_att is not None:
+                persistent_entries.append(
+                    PersistentMemory(
+                        ("moe.bvt_ffn", p8_att.backend.identity, p8_att.token),
+                        int(p8_att.resident_nbytes),
+                        int(p8_att.resident_nbytes),
+                    )
+                )
+            return MemoryRequirements(scratch=(), persistent=tuple(persistent_entries))
+
+        def _materialize(selection, device):
+            ordinal = int(device.ordinal)
+            cfg = fixed_cfg if selection is None else selection.config
+            exports = _b12x_bvt_decode_ffn_exports()
+            if exports is None:
+                raise RuntimeError("BvtDecodeFfnKernel(use_mhc=False) requires b12x.decode BVT exports")
+            _, compile_fn, _, _ = exports
+            runners: dict[tuple[bool, int], object] = {}
+            for dev_sel, bias in phases:
+                runner = compile_fn(
+                    ordinal,
+                    **self._compile_kwargs(cfg, device_slot_selection=dev_sel, slot_bias=bias),
+                )
+                load_programs(runner)
+                if hasattr(runner, "_refresh_measured_bpsm"):
+                    runner._refresh_measured_bpsm()
+                runners[(dev_sel, bias)] = runner
+            return _PreparedPersistentState(runners=runners, p8_config=None)
+
+        self.plan = Plan(
+            contract=BVT_DECODE_FFN_TUNING,
+            query=query,
+            invocation=FrozenMapping({"epilogue_mode": EPILOGUE_POST_ONLY}),
+            _compile_jobs=_compile_jobs,
+            _memory_requirements=_memory_requirements,
+            _materialize=_materialize,
+            override=fixed_cfg,
+            _device=self.device,
+        )
+
+        def _prepare_call(_state):
+            return PreparedCall(run=lambda: None, owners=(self.scratch,))
+
+        declare(
+            session,
+            (self.plan.request(name=name, prepare_call=_prepare_call, benchmark_call=None),),
+        )
+
+        def _finalize():
+            prepared = self.plan.prepared
+            prepared_state = None if prepared is None else prepared.state
+            if prepared_state is None:
+                from b12x.preparation.types import require_prepared
+
+                prepared_state = require_prepared(self.plan, "decode.bvt_ffn", self.device)
+            if isinstance(prepared_state, _PreparedPersistentState):
+                self._runners = dict(prepared_state.runners)
+            else:
+                self._runners = dict(prepared_state)
+            self.work_scratch_nbytes = int(self.layout.work_bytes)
+
+        register_finalizer(session, _finalize, workspace=workspace)
+
+    def functional(self, *, session=None) -> PreparedBvtDecodeFfn:
+        del session
+        return self
+
+    def _resolve_ipc_params(self) -> tuple[dict[str, int], tuple[bool, int]]:
+        if self.world_size == 1:
+            return (
+                {
+                    "peer_table_address": 0,
+                    "signal_table_address": 0,
+                    "shard_packs": 0,
+                    "region_packs": 0,
+                    "bank_stride_packs": 0,
+                    "ag_off_packs": 0,
+                },
+                (False, 0),
+            )
+        channel = _resolve_oneshot_channel(self.runtime)
+        if channel is None:
+            for_stream = getattr(self.runtime, "for_stream", None)
+            if (
+                callable(for_stream)
+                and getattr(self.runtime, "algorithm", None) == "oneshot"
+                and getattr(self.runtime, "single_channel", False)
+            ):
+                channel = for_stream()
+            if channel is None:
+                raise RuntimeError(
+                    "PreparedBvtDecodeFfn requires a live single-channel PCIeOneshotAllReduce"
+                )
+        peer_tbl, sig_tbl, shard_packs, region_packs, dev_sel, slot_bias = (
+            decode_channel_sentinel_params(channel)
+        )
+        num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
+            self.compile_max_tokens,
+            self.hidden_size,
+            shard_packs,
+            two_shot=(self.mlp_transport == "rsag"),
+            max_banks=_LAMPORT_MAX_BANKS,
+        )
+        if num_banks != self.num_banks:
+            raise RuntimeError(
+                f"PCIe channel bank count changed from compiled {self.num_banks} to {num_banks}"
+            )
+        phase = (bool(dev_sel), int(slot_bias) & 1 if dev_sel else 0)
+        return (
+            {
+                "peer_table_address": int(peer_tbl),
+                "signal_table_address": int(sig_tbl),
+                "shard_packs": int(shard_packs),
+                "region_packs": int(region_packs),
+                "bank_stride_packs": int(bank_stride),
+                "ag_off_packs": int(ag_off),
+            },
+            phase,
+        )
+
+    def _ensure_l2_persistence(self, scratch: torch.Tensor) -> None:
+        if not scratch.is_cuda or torch.cuda.is_current_stream_capturing():
+            return
+        stream = torch.cuda.current_stream(scratch.device)
+        key = (
+            int(stream.cuda_stream),
+            int(scratch.data_ptr()),
+            int(scratch.numel() * scratch.element_size()),
+        )
+        if self._l2_configured_key == key:
+            return
+        self._l2_configured_key = key
+        configure_l2_persistence(scratch, stream=stream)
+
+    def _record_active_sm_requirement(self) -> None:
+        if self.device.type != "cuda":
+            return
+        stream = torch.cuda.current_stream(self.device)
+        active_sms = max(1, int(get_active_sm_count(self.device, stream=stream)))
+        require_min_compute_sms(
+            active_sms,
+            device=self.device,
+            stream=stream,
+            owner="PreparedBvtDecodeFfn",
+        )
+
+    def run_eager(
+        self,
+        *,
+        normalized: torch.Tensor,
+        residual: torch.Tensor,
+        num_valid_tokens: torch.Tensor | None,
+        scratch: torch.Tensor,
+        work_scratch: torch.Tensor,
+    ) -> None:
+        if not self._runners:
+            raise RuntimeError(
+                "PreparedBvtDecodeFfn was invoked before PreparationSession finalization"
+            )
+        if not residual.is_contiguous():
+            raise ValueError("PreparedBvtDecodeFfn requires contiguous [tokens, hidden_size] residual")
+        self._ensure_l2_persistence(work_scratch)
+        self._record_active_sm_requirement()
+        valid_i32 = None
+        if num_valid_tokens is not None and self.has_valid_tokens:
+            valid_i32 = (
+                num_valid_tokens.contiguous()
+                if num_valid_tokens.dtype == torch.int32
+                else num_valid_tokens.to(torch.int32).contiguous()
+            )
+        ipc_kwargs, phase = self._resolve_ipc_params()
+        runner = self._runners[phase]
+        w2_lut_kwargs = (
+            {"w2_lut_u16": self.w2_lut_u16}
+            if self.bvt_has_w2_lut and self.w2_lut_u16 is not None
+            else {}
+        )
+        runner(
+            attn_out=normalized.contiguous(),
+            resid_in=residual,
+            resid_out=residual,
+            w1_codes=self.w1_codes,
+            w1_offsets=self.w1_offsets,
+            w1_rates=self.w1_rates,
+            w1_scales=self.w1_scales,
+            w2_codes=self.w2_codes,
+            w2_offsets=self.w2_offsets,
+            w2_rates=self.w2_rates,
+            w2_scales=self.w2_scales,
+            lut_u16=self.lut_u16,
+            **w2_lut_kwargs,
+            router_w=self.router_w,
+            correction_bias=self.correction_bias,
+            num_valid_tokens=valid_i32,
+            sh_gu_w=self.sh_gu_w,
+            sh_gu_s=self.sh_gu_s,
+            sh_down_w=self.sh_down_w,
+            sh_down_s=self.sh_down_s,
+            scratch=scratch,
+            work_scratch=work_scratch,
+            routed_scaling_factor=self.routed_scaling_factor,
+            **ipc_kwargs,
+        )
+
+    def __call__(
+        self,
+        normalized: torch.Tensor,
+        residual: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+        dependencies: tuple[torch.Tensor, ...] | list[torch.Tensor] = (),
+    ) -> torch.Tensor:
+        if self.scratch is None:
+            raise RuntimeError("PreparedBvtDecodeFfn requires declare_plans() before execution")
+        work_buf = torch.empty(
+            (max(self.work_scratch_nbytes or int(self.layout.work_bytes), 1),),
+            dtype=torch.uint8,
+            device=residual.device,
+        )
+        dep_list = [t for t in dependencies if isinstance(t, torch.Tensor)]
+        _persistent_bvt_decode_ffn_op(
+            normalized,
+            residual,
+            num_valid_tokens if self.has_valid_tokens else None,
+            self.scratch,
+            work_buf,
+            dep_list,
+            self.handle,
+        )
+        return residual
