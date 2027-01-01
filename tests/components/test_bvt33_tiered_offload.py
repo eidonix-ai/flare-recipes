@@ -532,6 +532,10 @@ def test_flashinfer_pr_fi3_bvt33_cpu_contract() -> None:
     bvt_mod = pytest.importorskip("b12x.moe._shared.p8.bvt33.runtime")
     p8_mod = pytest.importorskip("b12x.moe.fused_moe.trellismx_p8")
 
+    if not hasattr(bvt_mod, "Bvt33Pair8kMultiAtomTPMoE") or not hasattr(
+        p8_mod, "prepare_bvt33_external_experts"
+    ):
+        pytest.skip("requires FlashInfer #1009 BVT33 external-pool runtime")
     Bvt33Pair8kNativeTPMoE = bvt_mod.Bvt33Pair8kNativeTPMoE
     Bvt33Pair8kMultiAtomTPMoE = bvt_mod.Bvt33Pair8kMultiAtomTPMoE
     prepare_bvt33_external_experts = p8_mod.prepare_bvt33_external_experts
