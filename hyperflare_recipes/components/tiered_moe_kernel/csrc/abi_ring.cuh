@@ -571,7 +571,7 @@ __device__ __forceinline__ uint8_t read_n_cmds(const uint8_t* arr, int64_t idx) 
     return (n > 0) ? n : uint8_t{1};
 }
 
-__device__ __forceinline__ void bind_bvt33_expert_offsets(
+__device__ __forceinline__ void bind_bvt_expert_offsets(
     int e,
     int64_t byte_off,
     int64_t w1_b,
@@ -589,7 +589,7 @@ __device__ __forceinline__ void bind_bvt33_expert_offsets(
     }
 }
 
-__device__ __forceinline__ void clear_bvt33_expert_offsets(
+__device__ __forceinline__ void clear_bvt_expert_offsets(
     int e,
     int64_t sentinel,
     int64_t* w1_offsets_0,

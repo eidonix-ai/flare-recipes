@@ -209,7 +209,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
     fuses WO projection, lagged mHC residual updates, router, shared expert,
     routed experts (single-launch W4A8 MXFP4 dense or inline CSF, single-launch
-    BVT33 `hyb_n32k64` for standalone `quant_method == "bvt"` / `bvt_pair_e4m3_v1`
+    BVT `hyb_n32k64` for standalone `quant_method == "bvt"` / `bvt_pair_e4m3_v1`
     checkpoints, or 3-stage PDL TrellisMX P8 including `bvt32_h128` fallback),
     PCIe Lamport tile AllReduce, and next-layer pre-attention
     normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,

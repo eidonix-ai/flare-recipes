@@ -218,7 +218,7 @@ void tiered_moe_wait_and_bind_p8(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
-void tiered_moe_bind_bvt33_hits(
+void tiered_moe_bind_bvt_hits(
     torch::Tensor dir_meta,
     torch::Tensor active_count, torch::Tensor active_expert_ids,
     torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots,
@@ -230,7 +230,7 @@ void tiered_moe_bind_bvt33_hits(
     c10::optional<torch::Tensor> w2_offsets_1 = c10::nullopt
 );
 
-void tiered_moe_wait_and_bind_bvt33(
+void tiered_moe_wait_and_bind_bvt(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
     torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
@@ -351,7 +351,7 @@ void tiered_moe_trellis_tiled_wave_prepare(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
-void tiered_moe_bvt33_tiled_plan(
+void tiered_moe_bvt_tiled_plan(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
     torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
@@ -383,7 +383,7 @@ void tiered_moe_bvt33_tiled_plan(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
-void tiered_moe_bvt33_tiled_wave_prepare(
+void tiered_moe_bvt_tiled_wave_prepare(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
     torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,

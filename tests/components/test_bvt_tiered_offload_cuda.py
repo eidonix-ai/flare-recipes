@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA unit tests for BVT33 zero-unpack offset binding & hit/miss overlapped decode.
+"""CUDA unit tests for BVT zero-unpack offset binding & hit/miss overlapped decode.
 
 Skipped automatically when ``CUDA_VISIBLE_DEVICES=""`` (CPU-only CI / Phase 1).
 Run on SM120/SM121 GPU in Phase 2 to verify CUDA kernels + FlashInfer PR-FI-3 end-to-end.
@@ -15,20 +15,20 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.tiered_moe.packer import (
-    BVT33_N32K64_RATE_IDS,
-    BVT33_N32K64_RATE_K_STEP,
-    bvt33_rate_w1_w2_bytes,
+    BVT_N32K64_RATE_IDS,
+    BVT_N32K64_RATE_K_STEP,
+    bvt_rate_w1_w2_bytes,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="BVT33 tiered offload CUDA tests require an active CUDA device",
+    reason="BVT tiered offload CUDA tests require an active CUDA device",
 )
 
 
-def test_bvt33_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) -> None:
-    """Verify tiered_moe_bind_bvt33_hits & tiered_moe_wait_and_bind_bvt33 int64 math above 65 GiB."""
+def test_bvt_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) -> None:
+    """Verify tiered_moe_bind_bvt_hits & tiered_moe_wait_and_bind_bvt int64 math above 65 GiB."""
     mod = init_tiered_kernel(tmp_path / "kcache")
     dev = torch.device("cuda")
     E = 8
@@ -95,8 +95,8 @@ def test_bvt33_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) ->
     w1_off_1 = torch.full((E,), -1, dtype=torch.int64, device=dev)
     w2_off_1 = torch.full((E,), -1, dtype=torch.int64, device=dev)
 
-    # Pass 1: bind_bvt33_hits -> hits (e=0, slot=1, r=0; e=5, slot=6, r=1) get >= 0; misses (e=2, 7) get -1.
-    mod.tiered_moe_bind_bvt33_hits(
+    # Pass 1: bind_bvt_hits -> hits (e=0, slot=1, r=0; e=5, slot=6, r=1) get >= 0; misses (e=2, 7) get -1.
+    mod.tiered_moe_bind_bvt_hits(
         dir_meta,
         active_count,
         active_expert_ids,
@@ -127,8 +127,8 @@ def test_bvt33_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) ->
         assert int(w1_off_1[e].item()) == -1
         assert int(w2_off_1[e].item()) == -1
 
-    # Pass 2: wait_and_bind_bvt33(misses_only=1) -> misses (e=2, 7) get >= 0; hits (e=0, 5) get -1.
-    mod.tiered_moe_wait_and_bind_bvt33(
+    # Pass 2: wait_and_bind_bvt(misses_only=1) -> misses (e=2, 7) get >= 0; hits (e=0, 5) get -1.
+    mod.tiered_moe_wait_and_bind_bvt(
         control, dev_comp, dir_meta,
         vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
         ram_inflight_slot, ram_inflight_comp,
@@ -155,8 +155,8 @@ def test_bvt33_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) ->
         assert int(w1_off_1[e].item()) == b + int(rate_atom[r].item())
         assert int(w2_off_1[e].item()) == b + int(rate_atom[r].item()) + int(rate_w1[r].item())
 
-    # Single-pass: wait_and_bind_bvt33(misses_only=0) -> ALL 4 active experts get >= 0.
-    mod.tiered_moe_wait_and_bind_bvt33(
+    # Single-pass: wait_and_bind_bvt(misses_only=0) -> ALL 4 active experts get >= 0.
+    mod.tiered_moe_wait_and_bind_bvt(
         control, dev_comp, dir_meta,
         vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
         ram_inflight_slot, ram_inflight_comp,
@@ -178,17 +178,17 @@ def test_bvt33_bind_hits_and_wait_and_bind_65gib_int64_safety(tmp_path: Path) ->
         assert int(w2_off_1[e].item()) == b + int(rate_atom[r].item()) + int(rate_w1[r].item())
 
 
-def test_bvt33_dual_atom_hit_miss_two_pass_parity() -> None:
-    """Verify 2-pass hit/miss overlap via Bvt33Pair8kMultiAtomTPMoE matches single-pass bit-for-bit."""
-    bvt_mod = pytest.importorskip("b12x.moe._shared.p8.bvt33.runtime")
-    Bvt33Pair8kNativeTPMoE = bvt_mod.Bvt33Pair8kNativeTPMoE
-    Bvt33Pair8kMultiAtomTPMoE = bvt_mod.Bvt33Pair8kMultiAtomTPMoE
-    bvt33_capacity_scratch_nbytes = bvt_mod.bvt33_capacity_scratch_nbytes
+def test_bvt_dual_atom_hit_miss_two_pass_parity() -> None:
+    """Verify 2-pass hit/miss overlap via BvtMultiAtomTPMoE matches single-pass bit-for-bit."""
+    bvt_mod = pytest.importorskip("b12x.moe._shared.p8.bvt.runtime")
+    BvtNativeTPMoE = bvt_mod.BvtNativeTPMoE
+    BvtMultiAtomTPMoE = bvt_mod.BvtMultiAtomTPMoE
+    bvt_capacity_scratch_nbytes = bvt_mod.bvt_capacity_scratch_nbytes
 
     dev = torch.device("cuda")
     torch.manual_seed(42)
     E, H, atom_inter, top_k, M = 8, 512, 128, 4, 4
-    r1_b, r2_b = bvt33_rate_w1_w2_bytes(H, atom_inter, 3, 3, gated=True)
+    r1_b, r2_b = bvt_rate_w1_w2_bytes(H, atom_inter, 3, 3, gated=True)
     atom_b = r1_b + r2_b
     slot_b = 2 * atom_b
     pool = torch.randint(0, 256, (E * slot_b,), dtype=torch.uint8, device=dev)
@@ -202,8 +202,8 @@ def test_bvt33_dual_atom_hit_miss_two_pass_parity() -> None:
         "apply_h128_in": "1",
         "apply_h128_mid": "1",
         "w2_output_h512_fused": "0",
-        "rate_ids": str(list(BVT33_N32K64_RATE_IDS)),
-        "rate_k_step": str(list(BVT33_N32K64_RATE_K_STEP)),
+        "rate_ids": str(list(BVT_N32K64_RATE_IDS)),
+        "rate_k_step": str(list(BVT_N32K64_RATE_K_STEP)),
         "num_experts": str(E),
         "tp_size": "2",
     }
@@ -217,7 +217,7 @@ def test_bvt33_dual_atom_hit_miss_two_pass_parity() -> None:
             "w1_row_scales": (torch.randn((E, 2 * atom_inter), device=dev) * 0.05).to(torch.float16),
             "w2_row_scales": (torch.randn((E, H), device=dev) * 0.05).to(torch.float16),
         }
-        rt = Bvt33Pair8kNativeTPMoE(
+        rt = BvtNativeTPMoE(
             tensors,
             dict(meta, rank=str(rk)),
             layer=0,
@@ -235,10 +235,10 @@ def test_bvt33_dual_atom_hit_miss_two_pass_parity() -> None:
         rt.bind_external_stream_pool(pool)
         atoms.append(rt)
 
-    multi = Bvt33Pair8kMultiAtomTPMoE(atoms, tp_rank=0, world_size=1)
+    multi = BvtMultiAtomTPMoE(atoms, tp_rank=0, world_size=1)
     multi.bind_external_stream_pool(pool)
     scratch = torch.empty(
-        (bvt33_capacity_scratch_nbytes(multi.launch_spec(), M),),
+        (bvt_capacity_scratch_nbytes(multi.launch_spec(), M),),
         dtype=torch.uint8,
         device=dev,
     )

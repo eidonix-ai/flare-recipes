@@ -742,6 +742,7 @@ class PreparationConfig(BasePreparationConfig):
     is_exl3: bool = False
     bvt_tp_degree: int | None = None
     bvt_manifest_sha256: str | None = None
+    bvt_supported_world_sizes: tuple[int, ...] | None = None
     policy: DeepSeek41TP3Policy | None = None
 
     @property
@@ -1008,7 +1009,11 @@ class PreparationConfig(BasePreparationConfig):
                 (
                     tuple(w for w in (1, 2, 3, 4, 6) if int(self.bvt_tp_degree) % w == 0)
                     if self.tiered_moe_offload.enabled
-                    else (int(self.bvt_tp_degree),)
+                    else (
+                        self.bvt_supported_world_sizes
+                        if self.bvt_supported_world_sizes is not None
+                        else (int(self.bvt_tp_degree),)
+                    )
                 ) if self.bvt_tp_degree is not None
                 else (
                     (1, 2, 3, 6) if self.is_exl3

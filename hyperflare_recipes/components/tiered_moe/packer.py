@@ -131,23 +131,23 @@ def trellis_min_dummy_pool_bytes(num_experts: int, hidden_size: int, intermediat
     return max(32 << 20, num_experts * max(2 * intermediate_size, hidden_size) * 16)
 
 
-BVT33_N32K64_RATE_IDS: tuple[int, ...] = (0, 1, 3, 5, 6, 7)
-BVT33_N32K64_RATE_K_STEP: tuple[int, ...] = (3, 4, 5, 6, 7, 8)
-BVT33_N32K64_RATE_S_BITS: tuple[int, ...] = (11, 11, 11, 10, 9, 8)
+BVT_N32K64_RATE_IDS: tuple[int, ...] = (0, 1, 3, 5, 6, 7)
+BVT_N32K64_RATE_K_STEP: tuple[int, ...] = (3, 4, 5, 6, 7, 8)
+BVT_N32K64_RATE_S_BITS: tuple[int, ...] = (11, 11, 11, 10, 9, 8)
 
 
-def _bvt33_k_step_map(
+def _bvt_k_step_map(
     rate_ids: Sequence[int] | None = None,
     rate_k_step: Sequence[int] | None = None,
 ) -> dict[int, int]:
-    ids = tuple(int(x) for x in (BVT33_N32K64_RATE_IDS if rate_ids is None else rate_ids))
-    steps = tuple(int(x) for x in (BVT33_N32K64_RATE_K_STEP if rate_k_step is None else rate_k_step))
+    ids = tuple(int(x) for x in (BVT_N32K64_RATE_IDS if rate_ids is None else rate_ids))
+    steps = tuple(int(x) for x in (BVT_N32K64_RATE_K_STEP if rate_k_step is None else rate_k_step))
     if len(ids) != len(steps) or not ids:
-        raise ValueError(f"BVT33 rate_ids {ids} and rate_k_step {steps} must be non-empty and equal length")
+        raise ValueError(f"BVT rate_ids {ids} and rate_k_step {steps} must be non-empty and equal length")
     return dict(zip(ids, steps, strict=True))
 
 
-def bvt33_rate_w1_w2_bytes(
+def bvt_rate_w1_w2_bytes(
     hidden_size: int,
     atom_intermediate_size: int,
     r1: int,
@@ -158,35 +158,35 @@ def bvt33_rate_w1_w2_bytes(
     rate_ids: Sequence[int] | None = None,
     rate_k_step: Sequence[int] | None = None,
 ) -> tuple[int, int]:
-    """Return exact per-atom ``(w1_bytes, w2_bytes)`` for one BVT33 ``(r1, r2)`` rate class."""
+    """Return exact per-atom ``(w1_bytes, w2_bytes)`` for one BVT ``(r1, r2)`` rate class."""
     H = int(hidden_size)
     I_atom = int(atom_intermediate_size)
     if H <= 0 or I_atom <= 0 or (H % 64) != 0 or (I_atom % 64) != 0:
         raise ValueError(
-            f"BVT33 requires positive hidden_size ({H}) and atom_intermediate_size ({I_atom}) divisible by 64"
+            f"BVT requires positive hidden_size ({H}) and atom_intermediate_size ({I_atom}) divisible by 64"
         )
     if str(tile_layout).strip() != "hyb_n32k64":
-        raise ValueError(f"tiered BVT33 offload requires tile_layout='hyb_n32k64', got {tile_layout!r}")
-    k_step_by_id = _bvt33_k_step_map(rate_ids, rate_k_step)
+        raise ValueError(f"tiered BVT offload requires tile_layout='hyb_n32k64', got {tile_layout!r}")
+    k_step_by_id = _bvt_k_step_map(rate_ids, rate_k_step)
     if int(r1) not in k_step_by_id or int(r2) not in k_step_by_id:
-        raise ValueError(f"unsupported BVT33 rate pair {(int(r1), int(r2))}; known rate_ids={sorted(k_step_by_id)}")
+        raise ValueError(f"unsupported BVT rate pair {(int(r1), int(r2))}; known rate_ids={sorted(k_step_by_id)}")
     w1_rows = 2 * I_atom if gated else I_atom
     num1 = w1_rows * H * k_step_by_id[int(r1)]
     num2 = H * I_atom * k_step_by_id[int(r2)]
     if (num1 % 16) != 0 or (num2 % 16) != 0:
-        raise ValueError(f"BVT33 byte calculation not byte-aligned for H={H}, I_atom={I_atom}, rates={(r1, r2)}")
+        raise ValueError(f"BVT byte calculation not byte-aligned for H={H}, I_atom={I_atom}, rates={(r1, r2)}")
     w1_b = num1 // 16
     w2_b = num2 // 16
     if (w1_b % ALIGN_4K) != 0 or (w2_b % ALIGN_4K) != 0:
         raise ValueError(
-            f"BVT33 per-atom extent bytes must be exact 4 KiB multiples (0 padding): "
+            f"BVT per-atom extent bytes must be exact 4 KiB multiples (0 padding): "
             f"got w1={w1_b}, w2={w2_b} for H={H}, I_atom={I_atom}, rates={(r1, r2)}"
         )
     return w1_b, w2_b
 
 
-def bvt33_min_dummy_pool_bytes(rate_bytes: Sequence[int]) -> int:
-    """Minimum placeholder pool size covering at least one full max-rate BVT33 expert slab."""
+def bvt_min_dummy_pool_bytes(rate_bytes: Sequence[int]) -> int:
+    """Minimum placeholder pool size covering at least one full max-rate BVT expert slab."""
     max_b = max((int(b) for b in rate_bytes), default=0)
     return max(max_b, 2 << 20)
 
@@ -1290,8 +1290,8 @@ class TrellisSlabLayout:
 
 
 @dataclass(frozen=True)
-class Bvt33SlabLayout:
-    """Variable-rate per-expert byte geometry for zero-unpack BVT33 HYB-E4M3 offloading."""
+class BvtSlabLayout:
+    """Variable-rate per-expert byte geometry for zero-unpack BVT HYB-E4M3 offloading."""
 
     rate_classes: tuple[tuple[int, int], ...]
     rate_w1_bytes: tuple[int, ...]
@@ -1503,16 +1503,16 @@ def persist_p8_runtime_fields(
     return storage_map if return_storage_map else None
 
 
-def _bvt33_runtime(prepared: Any) -> Any | None:
-    """Return the bound Bvt33Pair8kNativeTPMoE / MultiAtom runtime for a BVT33 layer, or None."""
+def _bvt_runtime(prepared: Any) -> Any | None:
+    """Return the bound BvtNativeTPMoE / MultiAtom runtime for a BVT layer, or None."""
     if prepared is None:
         return None
-    for attr in ("_bvt33_runtime", "bvt33_runtime"):
+    for attr in ("_bvt_runtime", "bvt_runtime"):
         direct = getattr(prepared, attr, None)
         if direct is not None:
             return direct
     direct_p8 = getattr(prepared, "_trellismx_p8_runtime", None)
-    if direct_p8 is not None and bool(getattr(direct_p8, "is_bvt33_pair8k", False)):
+    if direct_p8 is not None and bool(getattr(direct_p8, "is_bvt_pair8k", False)):
         return direct_p8
     try:
         from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
@@ -1520,30 +1520,30 @@ def _bvt33_runtime(prepared: Any) -> Any | None:
         return None
     attachment = trellismx_p8_attachment(prepared)
     rt = None if attachment is None else getattr(attachment, "runtime", None)
-    if rt is not None and bool(getattr(rt, "is_bvt33_pair8k", False)):
+    if rt is not None and bool(getattr(rt, "is_bvt_pair8k", False)):
         return rt
     return None
 
 
-def _is_bvt33_layer(prepared: Any) -> bool:
-    """Return True when ``prepared`` is an offloaded or resident BVT33 HYB-E4M3 layer."""
+def _is_bvt_layer(prepared: Any) -> bool:
+    """Return True when ``prepared`` is an offloaded or resident BVT HYB-E4M3 layer."""
     if prepared is None:
         return False
-    return bool(getattr(prepared, "_is_bvt33", False)) or _bvt33_runtime(prepared) is not None
+    return bool(getattr(prepared, "_is_bvt", False)) or _bvt_runtime(prepared) is not None
 
 
 def _trellismx_p8_runtime(prepared: Any) -> Any | None:
     """Return the bound P8NativeTPMoE runtime for a resident TrellisMX PreparedExperts, or None."""
     direct = getattr(prepared, "_trellismx_p8_runtime", None)
     if direct is not None:
-        return None if bool(getattr(direct, "is_bvt33_pair8k", False)) else direct
+        return None if bool(getattr(direct, "is_bvt_pair8k", False)) else direct
     try:
         from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
     except ImportError:
         return None
     attachment = trellismx_p8_attachment(prepared)
     rt = None if attachment is None else getattr(attachment, "runtime", None)
-    if rt is not None and bool(getattr(rt, "is_bvt33_pair8k", False)):
+    if rt is not None and bool(getattr(rt, "is_bvt_pair8k", False)):
         return None
     return rt
 
@@ -1663,11 +1663,11 @@ class OffloadedTrellisLayer:
     "lut_u16",
 ))
 @dataclass(frozen=True)
-class OffloadedBvt33Layer:
-    """Resident per-atom FP16 row scales, rates, and LUT for one offloaded BVT33 HYB-E4M3 layer."""
+class OffloadedBvtLayer:
+    """Resident per-atom FP16 row scales, rates, and LUT for one offloaded BVT HYB-E4M3 layer."""
 
     _is_offloaded_layer_scales: ClassVar[bool] = True
-    _is_bvt33: ClassVar[bool] = True
+    _is_bvt: ClassVar[bool] = True
 
     w1_expert_rates: torch.Tensor
     w2_expert_rates: torch.Tensor
@@ -1694,8 +1694,8 @@ class OffloadedBvt33Layer:
         return getattr(self, "_runtime", None)
 
     @property
-    def bvt33_runtime(self) -> Any:
-        return getattr(self, "_bvt33_runtime", None)
+    def bvt_runtime(self) -> Any:
+        return getattr(self, "_bvt_runtime", None)
 
     @property
     def sidecar_metadata(self) -> dict[str, str]:
@@ -1704,8 +1704,8 @@ class OffloadedBvt33Layer:
     def bind_runtime(self, runtime: TieredMoeRuntime) -> None:
         object.__setattr__(self, "_runtime", runtime)
 
-    def bind_bvt33_runtime(self, bvt33_runtime: Any, metadata: Mapping[str, str]) -> None:
-        object.__setattr__(self, "_bvt33_runtime", bvt33_runtime)
+    def bind_bvt_runtime(self, bvt_runtime: Any, metadata: Mapping[str, str]) -> None:
+        object.__setattr__(self, "_bvt_runtime", bvt_runtime)
         object.__setattr__(self, "_sidecar_metadata", dict(metadata))
 
     def to_serializable_state(self) -> dict[str, Any]:
@@ -1738,8 +1738,8 @@ class OffloadedBvt33Layer:
         state: Mapping[str, Any],
         *,
         device: torch.device | str = "cpu",
-    ) -> OffloadedBvt33Layer:
-        """Reconstruct an ``OffloadedBvt33Layer`` from :meth:`to_serializable_state`."""
+    ) -> OffloadedBvtLayer:
+        """Reconstruct an ``OffloadedBvtLayer`` from :meth:`to_serializable_state`."""
         dev = torch.device(device)
         return cls(
             w1_expert_rates=state["w1_expert_rates"].to(device=dev, dtype=torch.uint8).contiguous(),
@@ -1817,37 +1817,37 @@ class TieredExpertExtentPacker:
         )
         self.canonical_dir = self.shared_base_dir / "canonical_mxfp4_atoms"
         self.canonical_trellis_dir = self.shared_base_dir / "canonical_trellismx_atoms"
-        self.canonical_bvt33_dir = self.shared_base_dir / "canonical_bvt33_atoms"
+        self.canonical_bvt_dir = self.shared_base_dir / "canonical_bvt_atoms"
         self.sfb_dir = self.shared_base_dir / f"sfb_tp{config.world_size}_r{config.rank}"
 
         self.layout: ExpertSlabLayout | None = None
         self.trellis_layout: TrellisSlabLayout | None = None
-        self.bvt33_layout: Bvt33SlabLayout | None = None
+        self.bvt_layout: BvtSlabLayout | None = None
         self.layer_scales: list[OffloadedLayerScales] = []
         self._gen_id = f"gen-{uuid.uuid4().hex[:16]}"
         self.trellis_layers: list[OffloadedTrellisLayer] = []
-        self.bvt33_layers: list[OffloadedBvt33Layer] = []
+        self.bvt_layers: list[OffloadedBvtLayer] = []
         self.expert_rates_cpu: list[torch.Tensor] = []
-        self._bvt33_preset_rate_classes: tuple[tuple[int, int], ...] | None = (
+        self._bvt_preset_rate_classes: tuple[tuple[int, int], ...] | None = (
             tuple(sorted({(int(r1), int(r2)) for r1, r2 in bvt_rate_classes}))
             if bvt_rate_classes is not None
             else None
         )
-        self._bvt33_rate_classes: tuple[tuple[int, int], ...] | None = None
-        self._bvt33_rate_w1_bytes: tuple[int, ...] | None = None
-        self._bvt33_rate_w2_bytes: tuple[int, ...] | None = None
-        self._bvt33_rate_atom_bytes: tuple[int, ...] | None = None
-        self._bvt33_rate_bytes: tuple[int, ...] | None = None
-        self._bvt33_atom_inter: int = 0
-        self._bvt33_tile_layout: str = "hyb_n32k64"
-        self._bvt33_sign_xor_mode: str = "hash_msb_d2"
-        self._bvt33_manifest_sha256: str = ""
-        self._canonical_bvt33_mode = False
-        self._bvt33_atom_reuse: dict[int, bool] = {}
-        self._bvt33_atom_manifests: dict[int, dict[str, Any]] = {}
-        self._bvt33_atom_writers: dict[int, _TrellisAtomWriterState] = {}
-        self._bvt33_layer_dir_entries: list[list[tuple[int, int, int]]] = []
-        self._resident_bvt33_layers: list[
+        self._bvt_rate_classes: tuple[tuple[int, int], ...] | None = None
+        self._bvt_rate_w1_bytes: tuple[int, ...] | None = None
+        self._bvt_rate_w2_bytes: tuple[int, ...] | None = None
+        self._bvt_rate_atom_bytes: tuple[int, ...] | None = None
+        self._bvt_rate_bytes: tuple[int, ...] | None = None
+        self._bvt_atom_inter: int = 0
+        self._bvt_tile_layout: str = "hyb_n32k64"
+        self._bvt_sign_xor_mode: str = "hash_msb_d2"
+        self._bvt_manifest_sha256: str = ""
+        self._canonical_bvt_mode = False
+        self._bvt_atom_reuse: dict[int, bool] = {}
+        self._bvt_atom_manifests: dict[int, dict[str, Any]] = {}
+        self._bvt_atom_writers: dict[int, _TrellisAtomWriterState] = {}
+        self._bvt_layer_dir_entries: list[list[tuple[int, int, int]]] = []
+        self._resident_bvt_layers: list[
             tuple[Any, int, tuple[tuple[int, int, int, int, int, int, int], ...]]
         ] = []
         self._trellis_rate_set: tuple[str, ...] | None = None
@@ -1911,9 +1911,9 @@ class TieredExpertExtentPacker:
         return self._canonical_trellis_mode
 
     @property
-    def uses_canonical_bvt33_atoms(self) -> bool:
-        """True when canonical multi-TP LCM BVT33 atom packing is active."""
-        return self._canonical_bvt33_mode
+    def uses_canonical_bvt_atoms(self) -> bool:
+        """True when canonical multi-TP LCM BVT atom packing is active."""
+        return self._canonical_bvt_mode
 
     @property
     def segment_names(self) -> tuple[str, ...]:
@@ -1936,7 +1936,7 @@ class TieredExpertExtentPacker:
         for p8_rt, _, _ in self._resident_trellis_layers:
             for tensor in (p8_rt.w13_stream, p8_rt.w2_stream):
                 ranges.append((int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size())))
-        for bvt_rt, _, _ in self._resident_bvt33_layers:
+        for bvt_rt, _, _ in self._resident_bvt_layers:
             for tensor in (bvt_rt.w1_codes, bvt_rt.w2_codes):
                 ranges.append((int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size())))
         return tuple(ranges)
@@ -3628,13 +3628,13 @@ class TieredExpertExtentPacker:
         return seg_idx, base_offset
 
 
-    def _canonical_bvt33_atom_manifest_path(self, atom_idx: int) -> Path:
-        return self.canonical_bvt33_dir / f"atom_{atom_idx:02d}.manifest.json"
+    def _canonical_bvt_atom_manifest_path(self, atom_idx: int) -> Path:
+        return self.canonical_bvt_dir / f"atom_{atom_idx:02d}.manifest.json"
 
-    def _canonical_bvt33_atom_seg_path(self, atom_idx: int, seg_idx: int) -> Path:
-        return self.canonical_bvt33_dir / f"atom_{atom_idx:02d}_seg_{seg_idx:03d}.bin"
+    def _canonical_bvt_atom_seg_path(self, atom_idx: int, seg_idx: int) -> Path:
+        return self.canonical_bvt_dir / f"atom_{atom_idx:02d}_seg_{seg_idx:03d}.bin"
 
-    def _check_existing_bvt33(
+    def _check_existing_bvt(
         self,
         rate_classes: tuple[tuple[int, int], ...],
         rate_w1_bytes: tuple[int, ...],
@@ -3650,7 +3650,7 @@ class TieredExpertExtentPacker:
             return False
         saved_classes = tuple((int(p[0]), int(p[1])) for p in meta.get("rate_classes", ()))
         if (
-            meta.get("format") != "bvt33_rate_grouped"
+            meta.get("format") != "bvt_rate_grouped"
             or meta.get("num_layers") != self.config.num_layers
             or meta.get("num_experts") != self.config.num_experts
             or meta.get("hidden_size") != self.config.hidden_size
@@ -3679,7 +3679,7 @@ class TieredExpertExtentPacker:
         ]
         return True
 
-    def _check_existing_bvt33_atom(
+    def _check_existing_bvt_atom(
         self,
         atom_idx: int,
         rate_classes: tuple[tuple[int, int], ...],
@@ -3690,7 +3690,7 @@ class TieredExpertExtentPacker:
         manifest_sha256: str,
     ) -> dict[str, Any] | None:
         assert self.lcm_shards is not None and self.lcm_shards > 1
-        manifest_path = self._canonical_bvt33_atom_manifest_path(atom_idx)
+        manifest_path = self._canonical_bvt_atom_manifest_path(atom_idx)
         if not manifest_path.exists():
             return None
         try:
@@ -3700,7 +3700,7 @@ class TieredExpertExtentPacker:
         global_inter = self.config.intermediate_size * self.config.world_size
         saved_classes = tuple((int(p[0]), int(p[1])) for p in meta.get("rate_classes", ()))
         if (
-            meta.get("format") != "canonical_bvt33_atom_v1"
+            meta.get("format") != "canonical_bvt_atom_v1"
             or meta.get("model_tag") != self.config.model_tag
             or meta.get("checkpoint_key") != self.config.checkpoint_key
             or meta.get("atom_index") != atom_idx
@@ -3734,12 +3734,12 @@ class TieredExpertExtentPacker:
             return None
         for k, (seg_name, expected_size) in enumerate(zip(segments, segment_bytes, strict=True)):
             expected_name = f"atom_{atom_idx:02d}_seg_{k:03d}.bin"
-            seg_path = self._canonical_bvt33_atom_seg_path(atom_idx, k)
+            seg_path = self._canonical_bvt_atom_seg_path(atom_idx, k)
             if seg_name != expected_name or not seg_path.exists() or seg_path.stat().st_size != int(expected_size):
                 return None
         return meta
 
-    def _check_existing_canonical_bvt33_dir(
+    def _check_existing_canonical_bvt_dir(
         self,
         rate_classes: tuple[tuple[int, int], ...],
         rate_w1_bytes: tuple[int, ...],
@@ -3762,7 +3762,7 @@ class TieredExpertExtentPacker:
             return False
         saved_classes = tuple((int(p[0]), int(p[1])) for p in meta.get("rate_classes", ()))
         return (
-            meta.get("format") == "canonical_bvt33_v1"
+            meta.get("format") == "canonical_bvt_v1"
             and meta.get("num_layers") == self.config.num_layers
             and meta.get("num_experts") == self.config.num_experts
             and meta.get("hidden_size") == self.config.hidden_size
@@ -3778,7 +3778,7 @@ class TieredExpertExtentPacker:
             and self._dir_path.stat().st_size == expected_dir_bytes
         )
 
-    def _init_bvt33_mode(
+    def _init_bvt_mode(
         self,
         rate_classes: tuple[tuple[int, int], ...],
         rate_w1_bytes: tuple[int, ...],
@@ -3790,57 +3790,57 @@ class TieredExpertExtentPacker:
         sign_xor_mode: str,
     ) -> None:
         if len(rate_classes) > 16:
-            raise ValueError(f"BVT33 tiered offload supports at most 16 rate classes, got {len(rate_classes)}")
-        self._bvt33_rate_classes = rate_classes
-        self._bvt33_rate_w1_bytes = rate_w1_bytes
-        self._bvt33_rate_w2_bytes = rate_w2_bytes
-        self._bvt33_rate_atom_bytes = rate_atom_bytes
-        self._bvt33_atom_inter = atom_inter
-        self._bvt33_tile_layout = tile_layout
-        self._bvt33_sign_xor_mode = sign_xor_mode
-        self._bvt33_manifest_sha256 = manifest_sha256
+            raise ValueError(f"BVT tiered offload supports at most 16 rate classes, got {len(rate_classes)}")
+        self._bvt_rate_classes = rate_classes
+        self._bvt_rate_w1_bytes = rate_w1_bytes
+        self._bvt_rate_w2_bytes = rate_w2_bytes
+        self._bvt_rate_atom_bytes = rate_atom_bytes
+        self._bvt_atom_inter = atom_inter
+        self._bvt_tile_layout = tile_layout
+        self._bvt_sign_xor_mode = sign_xor_mode
+        self._bvt_manifest_sha256 = manifest_sha256
         if self.lcm_shards is not None and self.lcm_shards > 1:
             M = self.lcm_shards
             C = M // self.config.world_size
             first_atom = self.config.rank * C
             if self.config.intermediate_size != C * atom_inter:
                 raise ValueError(
-                    f"canonical BVT33 packing requires intermediate_size ({self.config.intermediate_size}) "
+                    f"canonical BVT packing requires intermediate_size ({self.config.intermediate_size}) "
                     f"== atoms_per_expert ({C}) * atom_intermediate_size ({atom_inter})"
                 )
             rate_bytes = tuple(ab * C for ab in rate_atom_bytes)
-            self._bvt33_rate_bytes = rate_bytes
-            self._canonical_bvt33_mode = True
+            self._bvt_rate_bytes = rate_bytes
+            self._canonical_bvt_mode = True
             for c in range(first_atom, first_atom + C):
-                manifest = self._check_existing_bvt33_atom(
+                manifest = self._check_existing_bvt_atom(
                     c, rate_classes, rate_w1_bytes, rate_w2_bytes, rate_atom_bytes, atom_inter, manifest_sha256
                 )
                 if manifest is not None:
-                    self._bvt33_atom_reuse[c] = True
-                    self._bvt33_atom_manifests[c] = manifest
+                    self._bvt_atom_reuse[c] = True
+                    self._bvt_atom_manifests[c] = manifest
                 else:
-                    self._bvt33_atom_reuse[c] = False
-                    self._bvt33_atom_writers[c] = _TrellisAtomWriterState()
+                    self._bvt_atom_reuse[c] = False
+                    self._bvt_atom_writers[c] = _TrellisAtomWriterState()
             self._reuse_existing = (
-                all(self._bvt33_atom_reuse.values())
-                and self._check_existing_canonical_bvt33_dir(
+                all(self._bvt_atom_reuse.values())
+                and self._check_existing_canonical_bvt_dir(
                     rate_classes, rate_w1_bytes, rate_atom_bytes, rate_bytes, manifest_sha256
                 )
             )
         else:
             if self.config.intermediate_size != atom_inter:
                 raise ValueError(
-                    f"standalone BVT33 packing requires intermediate_size ({self.config.intermediate_size}) "
+                    f"standalone BVT packing requires intermediate_size ({self.config.intermediate_size}) "
                     f"== atom_intermediate_size ({atom_inter})"
                 )
             rate_bytes = rate_atom_bytes
-            self._bvt33_rate_bytes = rate_bytes
-            self._canonical_bvt33_mode = False
-            self._reuse_existing = self._check_existing_bvt33(
+            self._bvt_rate_bytes = rate_bytes
+            self._canonical_bvt_mode = False
+            self._reuse_existing = self._check_existing_bvt(
                 rate_classes, rate_w1_bytes, rate_atom_bytes, rate_bytes, manifest_sha256
             )
 
-    def _register_bvt33_geometry(
+    def _register_bvt_geometry(
         self,
         layer_idx: int,
         rate_classes: tuple[tuple[int, int], ...],
@@ -3854,13 +3854,13 @@ class TieredExpertExtentPacker:
         manifest_sha256: str,
     ) -> tuple[tuple[int, int], ...]:
         H = self.config.hidden_size
-        eff_classes = self._bvt33_preset_rate_classes or rate_classes
+        eff_classes = self._bvt_preset_rate_classes or rate_classes
         if layer_idx == 0:
             w1_list: list[int] = []
             w2_list: list[int] = []
             atom_list: list[int] = []
             for r1, r2 in eff_classes:
-                w1_b, w2_b = bvt33_rate_w1_w2_bytes(
+                w1_b, w2_b = bvt_rate_w1_w2_bytes(
                     H,
                     atom_inter,
                     r1,
@@ -3873,7 +3873,7 @@ class TieredExpertExtentPacker:
                 w1_list.append(w1_b)
                 w2_list.append(w2_b)
                 atom_list.append(w1_b + w2_b)
-            self._init_bvt33_mode(
+            self._init_bvt_mode(
                 eff_classes,
                 tuple(w1_list),
                 tuple(w2_list),
@@ -3884,18 +3884,18 @@ class TieredExpertExtentPacker:
                 sign_xor_mode,
             )
         else:
-            assert self._bvt33_rate_classes is not None
-            unknown = [p for p in rate_classes if p not in self._bvt33_rate_classes]
+            assert self._bvt_rate_classes is not None
+            unknown = [p for p in rate_classes if p not in self._bvt_rate_classes]
             if unknown:
                 raise ValueError(
-                    f"BVT33 layer {layer_idx} contains rate classes {unknown} absent from "
-                    f"registered model rate_classes {self._bvt33_rate_classes}; pass bvt_rate_classes upfront"
+                    f"BVT layer {layer_idx} contains rate classes {unknown} absent from "
+                    f"registered model rate_classes {self._bvt_rate_classes}; pass bvt_rate_classes upfront"
                 )
-        assert self._bvt33_rate_classes is not None
-        return self._bvt33_rate_classes
+        assert self._bvt_rate_classes is not None
+        return self._bvt_rate_classes
 
     @staticmethod
-    def _extract_bvt33_expert_slices(
+    def _extract_bvt_expert_slices(
         w1_codes: torch.Tensor,
         w1_offsets: torch.Tensor,
         w2_codes: torch.Tensor,
@@ -3915,7 +3915,7 @@ class TieredExpertExtentPacker:
         E = len(local_cls)
         if len(w1_off) != E or len(w2_off) != E:
             raise ValueError(
-                f"BVT33 layer {layer_idx} offset lengths {(len(w1_off), len(w2_off))} != num_experts {E}"
+                f"BVT layer {layer_idx} offset lengths {(len(w1_off), len(w2_off))} != num_experts {E}"
             )
         w1_total = int(w1_u8.numel())
         w2_total = int(w2_u8.numel())
@@ -3933,7 +3933,7 @@ class TieredExpertExtentPacker:
                 o2 = w2_off[e]
                 if o1 < 0 or o1 + w1_b > w1_total or o2 < 0 or o2 + w2_b > w2_total:
                     raise ValueError(
-                        f"BVT33 layer {layer_idx} expert {e} slice out of bounds: "
+                        f"BVT layer {layer_idx} expert {e} slice out of bounds: "
                         f"w1=[{o1}, {o1 + w1_b})/{w1_total}, w2=[{o2}, {o2 + w2_b})/{w2_total}"
                     )
                 buf[slot, :w1_b].copy_(w1_u8[o1 : o1 + w1_b])
@@ -3941,7 +3941,7 @@ class TieredExpertExtentPacker:
             groups.append((cls_idx, experts_in_cls, buf))
         return groups
 
-    def ingest_bvt33_layer(
+    def ingest_bvt_layer(
         self,
         layer_idx: int,
         atom_loader: Callable[[int, int, bool], tuple[dict[str, torch.Tensor], dict[str, Any]]],
@@ -3952,20 +3952,20 @@ class TieredExpertExtentPacker:
         manifest_sha256: str,
         rate_classes: Sequence[tuple[int, int]] | None = None,
         routed_scaling_factor: float = 1.0,
-    ) -> OffloadedBvt33Layer:
-        """Stream one BVT33 HYB-E4M3 layer into shared 4 KiB-aligned canonical ``LCM`` atoms.
+    ) -> OffloadedBvtLayer:
+        """Stream one BVT HYB-E4M3 layer into shared 4 KiB-aligned canonical ``LCM`` atoms.
 
         Each atom ``a`` stores contiguous ``[w1_codes_a | w2_codes_a]`` records grouped by
         ``(r1, r2)`` rate class with 0 padding bytes so ``TP=2 resident``, ``TP=2 pool``
         (``C=1``), and ``TP=1 pool`` (``C=2``) share the exact same canonical segments with
         zero weight duplication and zero runtime unpack kernel.
         """
-        if layer_idx != len(self.bvt33_layers):
+        if layer_idx != len(self.bvt_layers):
             raise ValueError(
-                f"BVT33 layers must be ingested in order: expected {len(self.bvt33_layers)}, got {layer_idx}"
+                f"BVT layers must be ingested in order: expected {len(self.bvt_layers)}, got {layer_idx}"
             )
-        if rate_classes is not None and self._bvt33_preset_rate_classes is None:
-            self._bvt33_preset_rate_classes = tuple(sorted({(int(r1), int(r2)) for r1, r2 in rate_classes}))
+        if rate_classes is not None and self._bvt_preset_rate_classes is None:
+            self._bvt_preset_rate_classes = tuple(sorted({(int(r1), int(r2)) for r1, r2 in rate_classes}))
         E = self.config.num_experts
         H = self.config.hidden_size
         inter = self.config.intermediate_size
@@ -3985,19 +3985,19 @@ class TieredExpertExtentPacker:
             atom_inter = inter
         if inter != C * atom_inter:
             raise ValueError(
-                f"BVT33 layer {layer_idx}: intermediate_size ({inter}) != C ({C}) * atom_inter ({atom_inter})"
+                f"BVT layer {layer_idx}: intermediate_size ({inter}) != C ({C}) * atom_inter ({atom_inter})"
             )
 
-        if layer_idx == 0 and self._bvt33_preset_rate_classes is not None:
+        if layer_idx == 0 and self._bvt_preset_rate_classes is not None:
             probe_tensors, probe_meta = atom_loader(layer_idx, my_atoms[0], False)
             gated_probe = bool(
                 probe_meta.get("gated", str(probe_meta.get("activation", "silu")).lower() != "clamped_relu2")
             )
             tile_layout_probe = str(probe_meta.get("tile_layout", "hyb_n32k64")).strip()
             sign_xor_probe = str(probe_meta.get("sign_xor_mode", "hash_msb_d2")).strip().lower()
-            self._register_bvt33_geometry(
+            self._register_bvt_geometry(
                 layer_idx,
-                self._bvt33_preset_rate_classes,
+                self._bvt_preset_rate_classes,
                 atom_inter=atom_inter,
                 gated=gated_probe,
                 tile_layout=tile_layout_probe,
@@ -4010,10 +4010,10 @@ class TieredExpertExtentPacker:
 
         atom_payloads: dict[int, tuple[dict[str, torch.Tensor], dict[str, Any]]] = {}
         for c in my_atoms:
-            if layer_idx == 0 and self._bvt33_rate_classes is None:
+            if layer_idx == 0 and self._bvt_rate_classes is None:
                 need_w = True
-            elif self._canonical_bvt33_mode:
-                need_w = not self._bvt33_atom_reuse[c]
+            elif self._canonical_bvt_mode:
+                need_w = not self._bvt_atom_reuse[c]
             else:
                 need_w = not self._reuse_existing
             atom_payloads[c] = atom_loader(layer_idx, c, need_w)
@@ -4023,7 +4023,7 @@ class TieredExpertExtentPacker:
         w2_rates_cpu = ref_tensors["w2_expert_rates"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
         if tuple(w1_rates_cpu.shape) != (E,) or tuple(w2_rates_cpu.shape) != (E,):
             raise ValueError(
-                f"BVT33 layer {layer_idx} rate shapes {(tuple(w1_rates_cpu.shape), tuple(w2_rates_cpu.shape))} != ({E},)"
+                f"BVT layer {layer_idx} rate shapes {(tuple(w1_rates_cpu.shape), tuple(w2_rates_cpu.shape))} != ({E},)"
             )
         lut_raw = None
         for lut_key in ("pair8k_lut_u16", "codebook_lut_u16", "lut_u16"):
@@ -4031,7 +4031,7 @@ class TieredExpertExtentPacker:
                 lut_raw = ref_tensors[lut_key].detach().to(device="cpu").contiguous()
                 break
         if lut_raw is None:
-            raise ValueError(f"BVT33 layer {layer_idx} atom {my_atoms[0]} is missing pair8k_lut_u16 / codebook_lut_u16")
+            raise ValueError(f"BVT layer {layer_idx} atom {my_atoms[0]} is missing pair8k_lut_u16 / codebook_lut_u16")
 
         for c in my_atoms[1:]:
             ct, _cm = atom_payloads[c]
@@ -4039,7 +4039,7 @@ class TieredExpertExtentPacker:
             ow2_r = ct["w2_expert_rates"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
             if not (torch.equal(w1_rates_cpu, ow1_r) and torch.equal(w2_rates_cpu, ow2_r)):
                 raise ValueError(
-                    f"BVT33 layer {layer_idx} atom {c} expert rates differ from atom {my_atoms[0]}"
+                    f"BVT layer {layer_idx} atom {c} expert rates differ from atom {my_atoms[0]}"
                 )
             olut = None
             for lut_key in ("pair8k_lut_u16", "codebook_lut_u16", "lut_u16"):
@@ -4047,7 +4047,7 @@ class TieredExpertExtentPacker:
                     olut = ct[lut_key].detach().to(device="cpu").contiguous()
                     break
             if olut is not None and not torch.equal(lut_raw, olut):
-                raise ValueError(f"BVT33 layer {layer_idx} atom {c} LUT differs from atom {my_atoms[0]}")
+                raise ValueError(f"BVT layer {layer_idx} atom {c} LUT differs from atom {my_atoms[0]}")
 
         layer_pairs = tuple(sorted(set(zip(w1_rates_cpu.tolist(), w2_rates_cpu.tolist(), strict=True))))
         activation = str(ref_meta.get("activation", "silu")).strip().lower()
@@ -4055,8 +4055,8 @@ class TieredExpertExtentPacker:
         tile_layout = str(ref_meta.get("tile_layout", "hyb_n32k64")).strip()
         sign_xor_mode = str(ref_meta.get("sign_xor_mode", "hash_msb_d2")).strip().lower()
 
-        if self._bvt33_rate_classes is None or layer_idx > 0:
-            eff_classes = self._register_bvt33_geometry(
+        if self._bvt_rate_classes is None or layer_idx > 0:
+            eff_classes = self._register_bvt_geometry(
                 layer_idx,
                 layer_pairs,
                 atom_inter=atom_inter,
@@ -4068,18 +4068,18 @@ class TieredExpertExtentPacker:
                 manifest_sha256=manifest_sha256,
             )
         else:
-            eff_classes = self._bvt33_rate_classes
+            eff_classes = self._bvt_rate_classes
             unknown = [p for p in layer_pairs if p not in eff_classes]
             if unknown:
                 raise ValueError(
-                    f"BVT33 layer {layer_idx} contains rate classes {unknown} absent from {eff_classes}"
+                    f"BVT layer {layer_idx} contains rate classes {unknown} absent from {eff_classes}"
                 )
 
         assert (
-            self._bvt33_rate_w1_bytes is not None
-            and self._bvt33_rate_w2_bytes is not None
-            and self._bvt33_rate_atom_bytes is not None
-            and self._bvt33_rate_bytes is not None
+            self._bvt_rate_w1_bytes is not None
+            and self._bvt_rate_w2_bytes is not None
+            and self._bvt_rate_atom_bytes is not None
+            and self._bvt_rate_bytes is not None
         )
         cls_to_idx = {pair: idx for idx, pair in enumerate(eff_classes)}
         local_cls = [
@@ -4090,47 +4090,47 @@ class TieredExpertExtentPacker:
         self.expert_rates_cpu.append(expert_cls_cpu)
         rate_counts = [sum(1 for r in local_cls if r == cls_idx) for cls_idx in range(len(eff_classes))]
 
-        if self._canonical_bvt33_mode:
+        if self._canonical_bvt_mode:
             layer_seg_k: int | None = None
             layer_off: int | None = None
             for c in my_atoms:
-                if self._bvt33_atom_reuse[c]:
-                    pl = self._bvt33_atom_manifests[c]["layer_placements"][layer_idx]
+                if self._bvt_atom_reuse[c]:
+                    pl = self._bvt_atom_manifests[c]["layer_placements"][layer_idx]
                     if list(pl["rate_counts"]) != rate_counts:
                         raise ValueError(
-                            f"existing canonical BVT33 atom {c} layer {layer_idx} rate_counts "
+                            f"existing canonical BVT atom {c} layer {layer_idx} rate_counts "
                             f"{pl['rate_counts']} != expected {rate_counts}"
                         )
                     seg_k, off = int(pl["seg_idx"]), int(pl["offset"])
                 else:
                     ct, _cm = atom_payloads[c]
-                    groups = self._extract_bvt33_expert_slices(
+                    groups = self._extract_bvt_expert_slices(
                         ct["w1_codes"],
                         ct["w1_expert_offsets"],
                         ct["w2_codes"],
                         ct["w2_expert_offsets"],
                         local_cls,
                         eff_classes,
-                        self._bvt33_rate_w1_bytes,
-                        self._bvt33_rate_w2_bytes,
+                        self._bvt_rate_w1_bytes,
+                        self._bvt_rate_w2_bytes,
                         layer_idx=layer_idx,
                     )
                     parts = [buf.reshape(-1) for _cls_idx, _exps, buf in groups]
                     atom_layer_u8 = (
                         torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8)
                     )
-                    seg_k, off = self._bvt33_atom_writers[c].write_layer(
+                    seg_k, off = self._bvt_atom_writers[c].write_layer(
                         atom_layer_u8,
                         rate_counts=rate_counts,
                         max_seg_bytes=self._canonical_segment_max_bytes,
-                        seg_path_fn=lambda k, c=c: self._canonical_bvt33_atom_seg_path(c, k),
+                        seg_path_fn=lambda k, c=c: self._canonical_bvt_atom_seg_path(c, k),
                     )
                     del groups, parts, atom_layer_u8
                 if layer_seg_k is None:
                     layer_seg_k, layer_off = seg_k, off
                 elif (seg_k, off) != (layer_seg_k, layer_off):
                     raise RuntimeError(
-                        f"canonical BVT33 atom {c} layer {layer_idx} placement {(seg_k, off)} "
+                        f"canonical BVT atom {c} layer {layer_idx} placement {(seg_k, off)} "
                         f"diverged from {(layer_seg_k, layer_off)}"
                     )
             assert layer_seg_k is not None and layer_off is not None
@@ -4140,22 +4140,22 @@ class TieredExpertExtentPacker:
                 experts_in_cls = [e for e in range(E) if local_cls[e] == cls_idx]
                 if not experts_in_cls:
                     continue
-                ab = self._bvt33_rate_atom_bytes[cls_idx]
+                ab = self._bvt_rate_atom_bytes[cls_idx]
                 for slot, e in enumerate(experts_in_cls):
                     layer_dir_entries[e] = (layer_seg_k, cur_off + slot * ab, ab)
                 cur_off += len(experts_in_cls) * ab
-            self._bvt33_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
+            self._bvt_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
         elif not self._reuse_existing:
             ct, _cm = atom_payloads[my_atoms[0]]
-            groups = self._extract_bvt33_expert_slices(
+            groups = self._extract_bvt_expert_slices(
                 ct["w1_codes"],
                 ct["w1_expert_offsets"],
                 ct["w2_codes"],
                 ct["w2_expert_offsets"],
                 local_cls,
                 eff_classes,
-                self._bvt33_rate_w1_bytes,
-                self._bvt33_rate_w2_bytes,
+                self._bvt_rate_w1_bytes,
+                self._bvt_rate_w2_bytes,
                 layer_idx=layer_idx,
             )
             layer_bytes = sum(int(buf.numel()) for _, _, buf in groups)
@@ -4166,7 +4166,7 @@ class TieredExpertExtentPacker:
             assert self._cur_seg_file is not None
             layer_dir_entries = [None] * E
             for cls_idx, experts_in_cls, buf in groups:
-                ab = self._bvt33_rate_atom_bytes[cls_idx]
+                ab = self._bvt_rate_atom_bytes[cls_idx]
                 for slot, e in enumerate(experts_in_cls):
                     self._cur_seg_file.write(memoryview(buf[slot].numpy()))
                     layer_dir_entries[e] = (self._cur_seg_idx, self._cur_seg_offset, ab)
@@ -4184,7 +4184,7 @@ class TieredExpertExtentPacker:
             expected_w1_rows = 2 * atom_inter if gated else atom_inter
             if tuple(w1s_cpu.shape) != (E, expected_w1_rows) or tuple(w2s_cpu.shape) != (E, H):
                 raise ValueError(
-                    f"BVT33 layer {layer_idx} atom {c} row scale shapes "
+                    f"BVT layer {layer_idx} atom {c} row scale shapes "
                     f"{(tuple(w1s_cpu.shape), tuple(w2s_cpu.shape))} != {((E, expected_w1_rows), (E, H))}"
                 )
             if dev.type == "cuda":
@@ -4220,9 +4220,9 @@ class TieredExpertExtentPacker:
             "apply_h128_in": bool(ref_meta.get("apply_h128_in", True)),
             "apply_h128_mid": bool(ref_meta.get("apply_h128_mid", True)),
             "w2_output_h512_fused": bool(ref_meta.get("w2_output_h512_fused", False)),
-            "rate_ids": list(ref_meta.get("rate_ids", BVT33_N32K64_RATE_IDS)),
-            "rate_k_step": list(ref_meta.get("rate_k_step", BVT33_N32K64_RATE_K_STEP)),
-            "rate_s_bits": list(ref_meta.get("rate_s_bits", BVT33_N32K64_RATE_S_BITS)),
+            "rate_ids": list(ref_meta.get("rate_ids", BVT_N32K64_RATE_IDS)),
+            "rate_k_step": list(ref_meta.get("rate_k_step", BVT_N32K64_RATE_K_STEP)),
+            "rate_s_bits": list(ref_meta.get("rate_s_bits", BVT_N32K64_RATE_S_BITS)),
             "inter_local": int(atom_inter),
             "hidden_size": int(H),
             "num_experts": int(E),
@@ -4232,7 +4232,7 @@ class TieredExpertExtentPacker:
             bvt_meta["lut"] = dict(ref_meta["lut"])
 
         atom_payloads.clear()
-        layer_obj = OffloadedBvt33Layer(
+        layer_obj = OffloadedBvtLayer(
             w1_expert_rates=w1_r_t,
             w2_expert_rates=w2_r_t,
             expert_rate_cls=cls_t,
@@ -4240,8 +4240,8 @@ class TieredExpertExtentPacker:
             w2_row_scales_atoms=tuple(w2_scales_atoms),
             lut_u16=lut_t,
             rate_classes=eff_classes,
-            rate_w1_bytes=self._bvt33_rate_w1_bytes,
-            rate_atom_bytes=self._bvt33_rate_atom_bytes,
+            rate_w1_bytes=self._bvt_rate_w1_bytes,
+            rate_atom_bytes=self._bvt_rate_atom_bytes,
             bvt_meta=bvt_meta,
             atoms_per_expert=C,
             num_experts=E,
@@ -4253,29 +4253,29 @@ class TieredExpertExtentPacker:
             routed_scaling_factor=float(routed_scaling_factor),
             layer=layer_idx,
         )
-        self.bvt33_layers.append(layer_obj)
+        self.bvt_layers.append(layer_obj)
         return layer_obj
 
-    def _attach_resident_bvt33_layer(self, layer_idx: int, bvt_rt: Any) -> tuple[int, int]:
-        """Bind one resident BVT33 layer to shared 4 KiB-aligned canonical atoms (zero weight duplication)."""
-        if layer_idx != len(self._resident_bvt33_layers):
+    def _attach_resident_bvt_layer(self, layer_idx: int, bvt_rt: Any) -> tuple[int, int]:
+        """Bind one resident BVT layer to shared 4 KiB-aligned canonical atoms (zero weight duplication)."""
+        if layer_idx != len(self._resident_bvt_layers):
             raise ValueError(
-                f"resident BVT33 layers must be attached in order: "
-                f"expected {len(self._resident_bvt33_layers)}, got {layer_idx}"
+                f"resident BVT layers must be attached in order: "
+                f"expected {len(self._resident_bvt_layers)}, got {layer_idx}"
             )
         H = self.config.hidden_size
         inter = self.config.intermediate_size
         E = self.config.num_experts
         if int(bvt_rt.hidden) != H or int(bvt_rt.intermediate) != inter or int(bvt_rt.experts) != E:
             raise ValueError(
-                f"resident BVT33 geometry mismatch at layer {layer_idx}: "
+                f"resident BVT geometry mismatch at layer {layer_idx}: "
                 f"got ({bvt_rt.experts}, {bvt_rt.hidden}, {bvt_rt.intermediate}), expected ({E}, {H}, {inter})"
             )
         if not (bvt_rt.w1_codes.is_contiguous() and bvt_rt.w2_codes.is_contiguous()):
-            raise ValueError(f"resident BVT33 code banks at layer {layer_idx} must be contiguous for strided init")
+            raise ValueError(f"resident BVT code banks at layer {layer_idx} must be contiguous for strided init")
         if self.lcm_shards is not None and self.lcm_shards > 1 and self.lcm_shards != self.config.world_size:
             raise ValueError(
-                f"resident BVT33 canonical attachment requires world_size ({self.config.world_size}) "
+                f"resident BVT canonical attachment requires world_size ({self.config.world_size}) "
                 f"== lcm_shards ({self.lcm_shards})"
             )
 
@@ -4286,23 +4286,23 @@ class TieredExpertExtentPacker:
         tile_layout = str(getattr(bvt_rt, "tile_layout", "hyb_n32k64")).strip()
         sign_xor_mode = str(getattr(bvt_rt, "sign_xor_mode", "hash_msb_d2")).strip().lower()
         manifest_sha = str(getattr(bvt_rt, "sidecar_manifest_sha256", ""))
-        rate_k_step = getattr(bvt_rt, "rate_k_step", BVT33_N32K64_RATE_K_STEP)
+        rate_k_step = getattr(bvt_rt, "rate_k_step", BVT_N32K64_RATE_K_STEP)
 
-        eff_classes = self._register_bvt33_geometry(
+        eff_classes = self._register_bvt_geometry(
             layer_idx,
             layer_pairs,
             atom_inter=inter,
             gated=gated,
             tile_layout=tile_layout,
             sign_xor_mode=sign_xor_mode,
-            rate_ids=BVT33_N32K64_RATE_IDS,
+            rate_ids=BVT_N32K64_RATE_IDS,
             rate_k_step=rate_k_step,
             manifest_sha256=manifest_sha,
         )
         assert (
-            self._bvt33_rate_w1_bytes is not None
-            and self._bvt33_rate_w2_bytes is not None
-            and self._bvt33_rate_atom_bytes is not None
+            self._bvt_rate_w1_bytes is not None
+            and self._bvt_rate_w2_bytes is not None
+            and self._bvt_rate_atom_bytes is not None
         )
         cls_to_idx = {pair: idx for idx, pair in enumerate(eff_classes)}
         local_cls = [
@@ -4312,15 +4312,15 @@ class TieredExpertExtentPacker:
         self.expert_rates_cpu.append(torch.tensor(local_cls, dtype=torch.int32))
         rate_counts = [sum(1 for r in local_cls if r == cls_idx) for cls_idx in range(len(eff_classes))]
 
-        groups = self._extract_bvt33_expert_slices(
+        groups = self._extract_bvt_expert_slices(
             bvt_rt.w1_codes,
             bvt_rt.w1_expert_offsets,
             bvt_rt.w2_codes,
             bvt_rt.w2_expert_offsets,
             local_cls,
             eff_classes,
-            self._bvt33_rate_w1_bytes,
-            self._bvt33_rate_w2_bytes,
+            self._bvt_rate_w1_bytes,
+            self._bvt_rate_w2_bytes,
             layer_idx=layer_idx,
         )
 
@@ -4333,8 +4333,8 @@ class TieredExpertExtentPacker:
         w1_cur = 0
         w2_cur = 0
         for cls_idx, experts_in_cls, buf in groups:
-            w1_b = self._bvt33_rate_w1_bytes[cls_idx]
-            w2_b = self._bvt33_rate_w2_bytes[cls_idx]
+            w1_b = self._bvt_rate_w1_bytes[cls_idx]
+            w2_b = self._bvt_rate_w2_bytes[cls_idx]
             w1_cls_offs[cls_idx] = w1_cur
             w2_cls_offs[cls_idx] = w2_cur
             for slot, e in enumerate(experts_in_cls):
@@ -4347,7 +4347,7 @@ class TieredExpertExtentPacker:
 
         if w1_cur != int(bvt_rt.w1_codes.numel()) or w2_cur != int(bvt_rt.w2_codes.numel()):
             raise ValueError(
-                f"resident BVT33 code byte size mismatch at layer {layer_idx}: "
+                f"resident BVT code byte size mismatch at layer {layer_idx}: "
                 f"expected ({w1_cur}, {w2_cur}), got ({int(bvt_rt.w1_codes.numel())}, {int(bvt_rt.w2_codes.numel())})"
             )
         reordered_w1 = torch.cat(w1_parts, dim=0) if w1_parts else torch.empty((0,), dtype=torch.uint8)
@@ -4361,29 +4361,29 @@ class TieredExpertExtentPacker:
         if bvt_rt.w1_codes.is_cuda:
             torch.cuda.empty_cache()
 
-        if self._canonical_bvt33_mode:
+        if self._canonical_bvt_mode:
             atom_id = self.config.rank
-            if self._bvt33_atom_reuse[atom_id]:
-                pl = self._bvt33_atom_manifests[atom_id]["layer_placements"][layer_idx]
+            if self._bvt_atom_reuse[atom_id]:
+                pl = self._bvt_atom_manifests[atom_id]["layer_placements"][layer_idx]
                 if list(pl["rate_counts"]) != rate_counts:
                     raise ValueError(
-                        f"existing canonical BVT33 atom {atom_id} layer {layer_idx} rate_counts "
+                        f"existing canonical BVT atom {atom_id} layer {layer_idx} rate_counts "
                         f"{pl['rate_counts']} != expected {rate_counts}"
                     )
                 seg_k, layer_off = int(pl["seg_idx"]), int(pl["offset"])
-                seg_path = self._canonical_bvt33_atom_seg_path(atom_id, seg_k)
+                seg_path = self._canonical_bvt_atom_seg_path(atom_id, seg_k)
                 cur_chk_off = layer_off
                 with seg_path.open("rb") as sf:
                     for cls_idx, experts_in_cls, buf in groups:
                         count = len(experts_in_cls)
-                        ab = self._bvt33_rate_atom_bytes[cls_idx]
+                        ab = self._bvt_rate_atom_bytes[cls_idx]
                         check_slots = (0, count - 1) if count > 1 else (0,)
                         for slot in check_slots:
                             sf.seek(cur_chk_off + slot * ab)
                             disk_atom = sf.read(ab)
                             if disk_atom != bytes(buf[slot].numpy()):
                                 raise ValueError(
-                                    f"existing canonical BVT33 atom segment {seg_path} does not match resident "
+                                    f"existing canonical BVT atom segment {seg_path} does not match resident "
                                     f"weights at layer {layer_idx} class {eff_classes[cls_idx]} slot {slot}; "
                                     "use a fresh --offload-extents-dir"
                                 )
@@ -4393,11 +4393,11 @@ class TieredExpertExtentPacker:
                 atom_layer_u8 = (
                     torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8)
                 )
-                seg_k, layer_off = self._bvt33_atom_writers[atom_id].write_layer(
+                seg_k, layer_off = self._bvt_atom_writers[atom_id].write_layer(
                     atom_layer_u8,
                     rate_counts=rate_counts,
                     max_seg_bytes=self._canonical_segment_max_bytes,
-                    seg_path_fn=lambda k, c=atom_id: self._canonical_bvt33_atom_seg_path(c, k),
+                    seg_path_fn=lambda k, c=atom_id: self._canonical_bvt_atom_seg_path(c, k),
                 )
                 del parts, atom_layer_u8
 
@@ -4406,15 +4406,15 @@ class TieredExpertExtentPacker:
             cur_off = layer_off
             for cls_idx, experts_in_cls, _buf in groups:
                 count = len(experts_in_cls)
-                w1_b = self._bvt33_rate_w1_bytes[cls_idx]
-                w2_b = self._bvt33_rate_w2_bytes[cls_idx]
+                w1_b = self._bvt_rate_w1_bytes[cls_idx]
+                w2_b = self._bvt_rate_w2_bytes[cls_idx]
                 ab = w1_b + w2_b
                 for slot, e in enumerate(experts_in_cls):
                     layer_dir_entries[e] = (seg_k, cur_off + slot * ab, ab)
                 rate_spans.append((cls_idx, count, cur_off, w1_cls_offs[cls_idx], w2_cls_offs[cls_idx], w1_b, w2_b))
                 cur_off += count * ab
-            self._bvt33_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
-            self._resident_bvt33_layers.append((bvt_rt, seg_k, tuple(rate_spans)))
+            self._bvt_layer_dir_entries.append([entry for entry in layer_dir_entries if entry is not None])
+            self._resident_bvt_layers.append((bvt_rt, seg_k, tuple(rate_spans)))
             del groups
             return seg_k, layer_off
 
@@ -4431,21 +4431,21 @@ class TieredExpertExtentPacker:
             with seg_path.open("rb") as sf:
                 for cls_idx, experts_in_cls, buf in groups:
                     count = len(experts_in_cls)
-                    w1_b = self._bvt33_rate_w1_bytes[cls_idx]
-                    w2_b = self._bvt33_rate_w2_bytes[cls_idx]
+                    w1_b = self._bvt_rate_w1_bytes[cls_idx]
+                    w2_b = self._bvt_rate_w2_bytes[cls_idx]
                     ab = w1_b + w2_b
                     for slot, e in enumerate(experts_in_cls):
                         eseg, eoff, elen = self._existing_dir_entries[base_idx + e]
                         if eseg != seg_idx or eoff != cur_off + slot * ab or elen != ab:
                             raise ValueError(
-                                f"existing BVT33 directory at L{layer_idx} E{e} is not rate-grouped in segment {seg_idx}"
+                                f"existing BVT directory at L{layer_idx} E{e} is not rate-grouped in segment {seg_idx}"
                             )
                     check_slots = (0, count - 1) if count > 1 else (0,)
                     for slot in check_slots:
                         sf.seek(cur_off + slot * ab)
                         if sf.read(ab) != bytes(buf[slot].numpy()):
                             raise ValueError(
-                                f"existing BVT33 slab segment {seg_path} does not match resident weights at "
+                                f"existing BVT slab segment {seg_path} does not match resident weights at "
                                 f"layer {layer_idx} class {eff_classes[cls_idx]} slot {slot}"
                             )
                     rate_spans.append((cls_idx, count, cur_off, w1_cls_offs[cls_idx], w2_cls_offs[cls_idx], w1_b, w2_b))
@@ -4462,8 +4462,8 @@ class TieredExpertExtentPacker:
             layer_dir_entries = [None] * E
             for cls_idx, experts_in_cls, buf in groups:
                 count = len(experts_in_cls)
-                w1_b = self._bvt33_rate_w1_bytes[cls_idx]
-                w2_b = self._bvt33_rate_w2_bytes[cls_idx]
+                w1_b = self._bvt_rate_w1_bytes[cls_idx]
+                w2_b = self._bvt_rate_w2_bytes[cls_idx]
                 ab = w1_b + w2_b
                 rate_seg_off = self._cur_seg_offset
                 for slot, e in enumerate(experts_in_cls):
@@ -4472,7 +4472,7 @@ class TieredExpertExtentPacker:
                     self._cur_seg_offset += ab
                 rate_spans.append((cls_idx, count, rate_seg_off, w1_cls_offs[cls_idx], w2_cls_offs[cls_idx], w1_b, w2_b))
             self._dir_entries.extend(entry for entry in layer_dir_entries if entry is not None)
-        self._resident_bvt33_layers.append((bvt_rt, seg_idx, tuple(rate_spans)))
+        self._resident_bvt_layers.append((bvt_rt, seg_idx, tuple(rate_spans)))
         del groups
         return seg_idx, base_offset
 
@@ -4489,9 +4489,9 @@ class TieredExpertExtentPacker:
         resident layer into the same format produced by :meth:`ingest_layer` / :meth:`ingest_trellismx_layer`
         so resident and offloaded exports share one set of weight payloads.
         """
-        bvt_rt = _bvt33_runtime(prepared)
+        bvt_rt = _bvt_runtime(prepared)
         if bvt_rt is not None:
-            return self._attach_resident_bvt33_layer(layer_idx, bvt_rt)
+            return self._attach_resident_bvt_layer(layer_idx, bvt_rt)
         p8_rt = _trellismx_p8_runtime(prepared)
         if p8_rt is not None:
             return self._attach_resident_trellismx_layer(layer_idx, p8_rt)
@@ -4711,21 +4711,21 @@ class TieredExpertExtentPacker:
         """Build StridedInitializerSpec entries for all attached resident layers."""
         from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
 
-        if self._resident_bvt33_layers:
+        if self._resident_bvt_layers:
             _dir_path, seg_paths, _layout = self.finalize()
             specs: list[StridedInitializerSpec] = []
-            for layer_idx, (bvt_rt, seg_k, rate_spans) in enumerate(self._resident_bvt33_layers):
+            for layer_idx, (bvt_rt, seg_k, rate_spans) in enumerate(self._resident_bvt_layers):
                 w1 = bvt_rt.w1_codes
                 w2 = bvt_rt.w2_codes
                 if not (w1.is_contiguous() and w2.is_contiguous()):
                     raise ValueError(
-                        f"resident BVT33 layer {layer_idx} code banks became non-contiguous before export"
+                        f"resident BVT layer {layer_idx} code banks became non-contiguous before export"
                     )
                 w1_ptr = int(w1.data_ptr())
                 w2_ptr = int(w2.data_ptr())
-                if self._canonical_bvt33_mode:
+                if self._canonical_bvt_mode:
                     sid = self.config.rank
-                    seg_str = str(self._canonical_bvt33_atom_seg_path(sid, seg_k).resolve())
+                    seg_str = str(self._canonical_bvt_atom_seg_path(sid, seg_k).resolve())
                     payload_name = f"shard-{sid:02d}/extents-experts-seg-{seg_k:03d}"
                 else:
                     seg_str = str(seg_paths[seg_k].resolve())
@@ -5496,16 +5496,16 @@ class TieredExpertExtentPacker:
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.trellis_layout
 
-    def _finalize_canonical_bvt33(self) -> tuple[Path, tuple[Path, ...], Bvt33SlabLayout]:
-        """Publish canonical ``LCM`` BVT33 atom manifests + deployment ``directory.bin``."""
+    def _finalize_canonical_bvt(self) -> tuple[Path, tuple[Path, ...], BvtSlabLayout]:
+        """Publish canonical ``LCM`` BVT atom manifests + deployment ``directory.bin``."""
         assert (
             self.lcm_shards is not None
             and self.lcm_shards > 1
-            and self._bvt33_rate_classes is not None
-            and self._bvt33_rate_w1_bytes is not None
-            and self._bvt33_rate_w2_bytes is not None
-            and self._bvt33_rate_atom_bytes is not None
-            and self._bvt33_rate_bytes is not None
+            and self._bvt_rate_classes is not None
+            and self._bvt_rate_w1_bytes is not None
+            and self._bvt_rate_w2_bytes is not None
+            and self._bvt_rate_atom_bytes is not None
+            and self._bvt_rate_bytes is not None
         )
         L = self.config.num_layers
         E = self.config.num_experts
@@ -5514,14 +5514,14 @@ class TieredExpertExtentPacker:
         first_atom = self.config.rank * C
         my_atoms = tuple(range(first_atom, first_atom + C))
         global_inter = self.config.intermediate_size * self.config.world_size
-        atom_inter = self._bvt33_atom_inter
+        atom_inter = self._bvt_atom_inter
 
         for c in my_atoms:
-            if not self._bvt33_atom_reuse[c]:
-                writer = self._bvt33_atom_writers[c]
+            if not self._bvt_atom_reuse[c]:
+                writer = self._bvt_atom_writers[c]
                 writer.close()
                 manifest_payload = {
-                    "format": "canonical_bvt33_atom_v1",
+                    "format": "canonical_bvt_atom_v1",
                     "model_tag": self.config.model_tag,
                     "checkpoint_key": self.config.checkpoint_key,
                     "atom_index": c,
@@ -5531,58 +5531,58 @@ class TieredExpertExtentPacker:
                     "hidden_size": self.config.hidden_size,
                     "global_intermediate_size": global_inter,
                     "atom_intermediate_size": atom_inter,
-                    "rate_classes": [list(p) for p in self._bvt33_rate_classes],
-                    "rate_w1_bytes": list(self._bvt33_rate_w1_bytes),
-                    "rate_w2_bytes": list(self._bvt33_rate_w2_bytes),
-                    "rate_atom_bytes": list(self._bvt33_rate_atom_bytes),
-                    "tile_layout": self._bvt33_tile_layout,
-                    "sign_xor_mode": self._bvt33_sign_xor_mode,
-                    "sidecar_manifest_sha256": self._bvt33_manifest_sha256,
+                    "rate_classes": [list(p) for p in self._bvt_rate_classes],
+                    "rate_w1_bytes": list(self._bvt_rate_w1_bytes),
+                    "rate_w2_bytes": list(self._bvt_rate_w2_bytes),
+                    "rate_atom_bytes": list(self._bvt_rate_atom_bytes),
+                    "tile_layout": self._bvt_tile_layout,
+                    "sign_xor_mode": self._bvt_sign_xor_mode,
+                    "sidecar_manifest_sha256": self._bvt_manifest_sha256,
                     "segment_max_bytes": self._canonical_segment_max_bytes,
                     "segments": [
-                        self._canonical_bvt33_atom_seg_path(c, k).name
+                        self._canonical_bvt_atom_seg_path(c, k).name
                         for k in range(len(writer.segment_bytes))
                     ],
                     "segment_bytes": list(writer.segment_bytes),
                     "layer_placements": list(writer.layer_placements),
                 }
-                _write_json_atomic(self._canonical_bvt33_atom_manifest_path(c), manifest_payload)
-                self._bvt33_atom_manifests[c] = manifest_payload
+                _write_json_atomic(self._canonical_bvt_atom_manifest_path(c), manifest_payload)
+                self._bvt_atom_manifests[c] = manifest_payload
 
-        num_atom_segs = len(self._bvt33_atom_manifests[my_atoms[0]]["segments"])
+        num_atom_segs = len(self._bvt_atom_manifests[my_atoms[0]]["segments"])
         for c in my_atoms[1:]:
-            if len(self._bvt33_atom_manifests[c]["segments"]) != num_atom_segs:
+            if len(self._bvt_atom_manifests[c]["segments"]) != num_atom_segs:
                 raise RuntimeError(
-                    f"canonical BVT33 atom {c} has {len(self._bvt33_atom_manifests[c]['segments'])} segments, "
+                    f"canonical BVT atom {c} has {len(self._bvt_atom_manifests[c]['segments'])} segments, "
                     f"expected {num_atom_segs}"
                 )
 
         total_model_bytes = sum(
-            self._bvt33_rate_bytes[r]
+            self._bvt_rate_bytes[r]
             for lr in self.expert_rates_cpu
             for r in lr.tolist()
         )
-        self.bvt33_layout = Bvt33SlabLayout(
-            rate_classes=self._bvt33_rate_classes,
-            rate_w1_bytes=self._bvt33_rate_w1_bytes,
-            rate_w2_bytes=self._bvt33_rate_w2_bytes,
-            rate_atom_bytes=self._bvt33_rate_atom_bytes,
-            rate_bytes=self._bvt33_rate_bytes,
-            max_slab_bytes=max(self._bvt33_rate_bytes),
+        self.bvt_layout = BvtSlabLayout(
+            rate_classes=self._bvt_rate_classes,
+            rate_w1_bytes=self._bvt_rate_w1_bytes,
+            rate_w2_bytes=self._bvt_rate_w2_bytes,
+            rate_atom_bytes=self._bvt_rate_atom_bytes,
+            rate_bytes=self._bvt_rate_bytes,
+            max_slab_bytes=max(self._bvt_rate_bytes),
             total_model_bytes=total_model_bytes,
             atoms_per_expert=C,
             first_atom=first_atom,
             lcm_shards=M,
             atom_intermediate_size=atom_inter,
-            tile_layout=self._bvt33_tile_layout,
-            sign_xor_mode=self._bvt33_sign_xor_mode,
+            tile_layout=self._bvt_tile_layout,
+            sign_xor_mode=self._bvt_sign_xor_mode,
         )
 
         seg_paths: list[Path] = []
         seg_names: list[str] = []
         for c in my_atoms:
             for k in range(num_atom_segs):
-                seg_paths.append(self._canonical_bvt33_atom_seg_path(c, k))
+                seg_paths.append(self._canonical_bvt_atom_seg_path(c, k))
                 seg_names.append(f"shard-{c:02d}/extents-experts-seg-{k:03d}")
         self._seg_paths = seg_paths
         self._seg_names = seg_names
@@ -5591,10 +5591,10 @@ class TieredExpertExtentPacker:
             extents_per_expert = C if C > 1 else 1
             dir_buf = bytearray(L * E * extents_per_expert * 24)
             pos = 0
-            for layer_entries in self._bvt33_layer_dir_entries:
+            for layer_entries in self._bvt_layer_dir_entries:
                 if len(layer_entries) != E:
                     raise RuntimeError(
-                        f"canonical BVT33 layer directory has {len(layer_entries)} entries, expected {E}"
+                        f"canonical BVT layer directory has {len(layer_entries)} entries, expected {E}"
                     )
                 for ak, a_off, a_len in layer_entries:
                     if C == 1:
@@ -5608,7 +5608,7 @@ class TieredExpertExtentPacker:
             _write_json_atomic(
                 self._manifest_path,
                 {
-                    "format": "canonical_bvt33_v1",
+                    "format": "canonical_bvt_v1",
                     "num_layers": L,
                     "num_experts": E,
                     "hidden_size": self.config.hidden_size,
@@ -5618,24 +5618,24 @@ class TieredExpertExtentPacker:
                     "world_size": self.config.world_size,
                     "lcm_shards": M,
                     "atoms_per_expert": C,
-                    "rate_classes": [list(p) for p in self._bvt33_rate_classes],
-                    "rate_w1_bytes": list(self._bvt33_rate_w1_bytes),
-                    "rate_w2_bytes": list(self._bvt33_rate_w2_bytes),
-                    "rate_atom_bytes": list(self._bvt33_rate_atom_bytes),
-                    "rate_bytes": list(self._bvt33_rate_bytes),
-                    "max_slab_bytes": self.bvt33_layout.max_slab_bytes,
+                    "rate_classes": [list(p) for p in self._bvt_rate_classes],
+                    "rate_w1_bytes": list(self._bvt_rate_w1_bytes),
+                    "rate_w2_bytes": list(self._bvt_rate_w2_bytes),
+                    "rate_atom_bytes": list(self._bvt_rate_atom_bytes),
+                    "rate_bytes": list(self._bvt_rate_bytes),
+                    "max_slab_bytes": self.bvt_layout.max_slab_bytes,
                     "total_model_bytes": total_model_bytes,
-                    "tile_layout": self._bvt33_tile_layout,
-                    "sign_xor_mode": self._bvt33_sign_xor_mode,
-                    "sidecar_manifest_sha256": self._bvt33_manifest_sha256,
+                    "tile_layout": self._bvt_tile_layout,
+                    "sign_xor_mode": self._bvt_sign_xor_mode,
+                    "sidecar_manifest_sha256": self._bvt_manifest_sha256,
                     "segment_names": seg_names,
                 },
             )
 
         self._finalized = True
-        return self._dir_path, tuple(self._seg_paths), self.bvt33_layout
+        return self._dir_path, tuple(self._seg_paths), self.bvt_layout
 
-    def finalize(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout | Bvt33SlabLayout]:
+    def finalize(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout | BvtSlabLayout]:
         """Flush segment files and write the packed 24-byte little-endian directory.
 
         Returns ``(dir_path, seg_paths, layout)``. For canonical resident MXFP4 CSF
@@ -5645,8 +5645,8 @@ class TieredExpertExtentPacker:
         """
         if self._finalized:
             layout = (
-                self.bvt33_layout
-                if self.bvt33_layout is not None
+                self.bvt_layout
+                if self.bvt_layout is not None
                 else (self.trellis_layout if self.trellis_layout is not None else self.layout)
             )
             assert layout is not None
@@ -5656,40 +5656,40 @@ class TieredExpertExtentPacker:
                 else self._dir_path
             )
             return dir_path, tuple(self._seg_paths), layout
-        bvt33_attached = max(len(self.bvt33_layers), len(self._resident_bvt33_layers))
-        if bvt33_attached > 0:
-            if bvt33_attached != self.config.num_layers:
+        bvt_attached = max(len(self.bvt_layers), len(self._resident_bvt_layers))
+        if bvt_attached > 0:
+            if bvt_attached != self.config.num_layers:
                 raise RuntimeError(
-                    f"expected {self.config.num_layers} BVT33 layers, found {bvt33_attached}"
+                    f"expected {self.config.num_layers} BVT layers, found {bvt_attached}"
                 )
-            if self._canonical_bvt33_mode:
-                return self._finalize_canonical_bvt33()
+            if self._canonical_bvt_mode:
+                return self._finalize_canonical_bvt()
             assert (
-                self._bvt33_rate_classes is not None
-                and self._bvt33_rate_w1_bytes is not None
-                and self._bvt33_rate_w2_bytes is not None
-                and self._bvt33_rate_atom_bytes is not None
-                and self._bvt33_rate_bytes is not None
+                self._bvt_rate_classes is not None
+                and self._bvt_rate_w1_bytes is not None
+                and self._bvt_rate_w2_bytes is not None
+                and self._bvt_rate_atom_bytes is not None
+                and self._bvt_rate_bytes is not None
             )
             total_model_bytes = sum(
-                self._bvt33_rate_bytes[r]
+                self._bvt_rate_bytes[r]
                 for lr in self.expert_rates_cpu
                 for r in lr.tolist()
             )
-            self.bvt33_layout = Bvt33SlabLayout(
-                rate_classes=self._bvt33_rate_classes,
-                rate_w1_bytes=self._bvt33_rate_w1_bytes,
-                rate_w2_bytes=self._bvt33_rate_w2_bytes,
-                rate_atom_bytes=self._bvt33_rate_atom_bytes,
-                rate_bytes=self._bvt33_rate_bytes,
-                max_slab_bytes=max(self._bvt33_rate_bytes),
+            self.bvt_layout = BvtSlabLayout(
+                rate_classes=self._bvt_rate_classes,
+                rate_w1_bytes=self._bvt_rate_w1_bytes,
+                rate_w2_bytes=self._bvt_rate_w2_bytes,
+                rate_atom_bytes=self._bvt_rate_atom_bytes,
+                rate_bytes=self._bvt_rate_bytes,
+                max_slab_bytes=max(self._bvt_rate_bytes),
                 total_model_bytes=total_model_bytes,
                 atoms_per_expert=1,
                 first_atom=self.config.rank,
                 lcm_shards=self.config.world_size,
-                atom_intermediate_size=self._bvt33_atom_inter,
-                tile_layout=self._bvt33_tile_layout,
-                sign_xor_mode=self._bvt33_sign_xor_mode,
+                atom_intermediate_size=self._bvt_atom_inter,
+                tile_layout=self._bvt_tile_layout,
+                sign_xor_mode=self._bvt_sign_xor_mode,
             )
             if not self._reuse_existing:
                 if self._cur_seg_file is not None:
@@ -5700,28 +5700,28 @@ class TieredExpertExtentPacker:
                     for seg_idx, rel_off, nbytes in self._dir_entries:
                         df.write(struct.pack("<IIQQ", seg_idx, 0, rel_off, nbytes))
                 self._manifest_path.write_text(json.dumps({
-                    "format": "bvt33_rate_grouped",
+                    "format": "bvt_rate_grouped",
                     "num_layers": self.config.num_layers,
                     "num_experts": self.config.num_experts,
                     "hidden_size": self.config.hidden_size,
                     "intermediate_size": self.config.intermediate_size,
-                    "atom_intermediate_size": self._bvt33_atom_inter,
+                    "atom_intermediate_size": self._bvt_atom_inter,
                     "rank": self.config.rank,
                     "world_size": self.config.world_size,
-                    "rate_classes": [list(p) for p in self._bvt33_rate_classes],
-                    "rate_w1_bytes": list(self._bvt33_rate_w1_bytes),
-                    "rate_w2_bytes": list(self._bvt33_rate_w2_bytes),
-                    "rate_atom_bytes": list(self._bvt33_rate_atom_bytes),
-                    "rate_bytes": list(self._bvt33_rate_bytes),
-                    "max_slab_bytes": self.bvt33_layout.max_slab_bytes,
+                    "rate_classes": [list(p) for p in self._bvt_rate_classes],
+                    "rate_w1_bytes": list(self._bvt_rate_w1_bytes),
+                    "rate_w2_bytes": list(self._bvt_rate_w2_bytes),
+                    "rate_atom_bytes": list(self._bvt_rate_atom_bytes),
+                    "rate_bytes": list(self._bvt_rate_bytes),
+                    "max_slab_bytes": self.bvt_layout.max_slab_bytes,
                     "total_model_bytes": total_model_bytes,
-                    "tile_layout": self._bvt33_tile_layout,
-                    "sign_xor_mode": self._bvt33_sign_xor_mode,
-                    "sidecar_manifest_sha256": self._bvt33_manifest_sha256,
+                    "tile_layout": self._bvt_tile_layout,
+                    "sign_xor_mode": self._bvt_sign_xor_mode,
+                    "sidecar_manifest_sha256": self._bvt_manifest_sha256,
                     "segments": [p.name for p in self._seg_paths],
                 }, indent=2))
             self._finalized = True
-            return self._dir_path, tuple(self._seg_paths), self.bvt33_layout
+            return self._dir_path, tuple(self._seg_paths), self.bvt_layout
         trellis_attached = max(len(self.trellis_layers), len(self._resident_trellis_layers))
         if trellis_attached > 0:
             if trellis_attached != self.config.num_layers:
@@ -5833,7 +5833,7 @@ class TieredExpertExtentPacker:
             writer.cleanup()
         for writer in self._trellis_atom_writers.values():
             writer.close()
-        for writer in self._bvt33_atom_writers.values():
+        for writer in self._bvt_atom_writers.values():
             writer.close()
         self._sfb_writer.cleanup()
         if self._rank_staging_dir is not None and self._rank_staging_dir.exists():

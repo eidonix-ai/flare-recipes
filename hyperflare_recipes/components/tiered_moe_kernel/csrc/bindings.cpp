@@ -335,7 +335,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
-        "tiered_moe_bind_bvt33_hits", &tiered_moe::tiered_moe_bind_bvt33_hits,
+        "tiered_moe_bind_bvt_hits", &tiered_moe::tiered_moe_bind_bvt_hits,
         py::arg("dir_meta"),
         py::arg("active_count"), py::arg("active_expert_ids"),
         py::arg("gather_src_slots"), py::arg("wait_comp_slots"),
@@ -347,7 +347,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("w2_offsets_1") = c10::nullopt);
 
     m.def(
-        "tiered_moe_wait_and_bind_bvt33", &tiered_moe::tiered_moe_wait_and_bind_bvt33,
+        "tiered_moe_wait_and_bind_bvt", &tiered_moe::tiered_moe_wait_and_bind_bvt,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
         py::arg("vram_slot"), py::arg("ram_slot"),
         py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
@@ -526,7 +526,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
-        "tiered_moe_bvt33_tiled_plan", &tiered_moe::tiered_moe_bvt33_tiled_plan,
+        "tiered_moe_bvt_tiled_plan", &tiered_moe::tiered_moe_bvt_tiled_plan,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
         py::arg("vram_slot"), py::arg("ram_slot"),
         py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
@@ -558,7 +558,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
-        "tiered_moe_bvt33_tiled_wave_prepare", &tiered_moe::tiered_moe_bvt33_tiled_wave_prepare,
+        "tiered_moe_bvt_tiled_wave_prepare", &tiered_moe::tiered_moe_bvt_tiled_wave_prepare,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
         py::arg("vram_slot"), py::arg("ram_slot"),
         py::arg("inflight_slot"), py::arg("inflight_is_bypass"),

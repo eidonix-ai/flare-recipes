@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-CPU unit tests for BVT33 (HYB-E4M3) tiered MoE offload & canonical LCM=2 atoms."""
+"""Pure-CPU unit tests for BVT (HYB-E4M3) tiered MoE offload & canonical LCM=2 atoms."""
 
 from __future__ import annotations
 
@@ -20,28 +20,28 @@ from hyperflare_recipes.components.bvt_moe import (
     detect_bvt_checkpoint,
     scan_bvt_rate_classes,
 )
-from hyperflare_recipes.components.moe import _is_bvt33_external_experts
+from hyperflare_recipes.components.moe import _is_bvt_external_experts
 from hyperflare_recipes.components.tiered_moe.ops import (
-    _op_bind_bvt33_hits,
-    _op_bvt33_external_moe_run,
-    _op_bvt33_tiled_plan,
-    _op_bvt33_tiled_wave_prepare,
-    _op_wait_and_bind_bvt33,
-    register_bvt33_runtime,
+    _op_bind_bvt_hits,
+    _op_bvt_external_moe_run,
+    _op_bvt_tiled_plan,
+    _op_bvt_tiled_wave_prepare,
+    _op_wait_and_bind_bvt,
+    register_bvt_runtime,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
-    BVT33_N32K64_RATE_IDS,
-    BVT33_N32K64_RATE_K_STEP,
-    Bvt33SlabLayout,
-    OffloadedBvt33Layer,
+    BVT_N32K64_RATE_IDS,
+    BVT_N32K64_RATE_K_STEP,
+    BvtSlabLayout,
+    OffloadedBvtLayer,
     TieredExpertExtentPacker,
     TieredMoeConfig,
-    _bvt33_runtime,
-    _is_bvt33_layer,
+    _bvt_runtime,
+    _is_bvt_layer,
     _trellismx_p8_runtime,
-    bvt33_min_dummy_pool_bytes,
-    bvt33_rate_w1_w2_bytes,
+    bvt_min_dummy_pool_bytes,
+    bvt_rate_w1_w2_bytes,
 )
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
@@ -49,18 +49,18 @@ from hyperflare_recipes.recipes.deepseek41.recipe import (
     DeepSeek41Checkpoint,
     DeepSeek41Parameters,
 )
-from hyperflare_recipes.recipes.deepseek41.weights import _annotate_bvt33_experts
+from hyperflare_recipes.recipes.deepseek41.weights import _annotate_bvt_experts
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 from ignition.preparation.rebuild_manifest import Opaque, Replicated, lookup_partition as partition_of
 
 
-DS41_BVT33_RATE_CLASSES = ((1, 1), (1, 3), (3, 3), (3, 5), (5, 5), (5, 6), (6, 6))
+DS41_BVT_RATE_CLASSES = ((1, 1), (1, 3), (3, 3), (3, 5), (5, 5), (5, 6), (6, 6))
 DS41_EXPECTED_W1_BYTES = {1: 2_949_120, 3: 3_686_400, 5: 4_423_680, 6: 5_160_960}
 DS41_EXPECTED_W2_BYTES = {1: 1_474_560, 3: 1_843_200, 5: 2_211_840, 6: 2_580_480}
 
 
-def _make_bvt33_synthetic_fixture(
+def _make_bvt_synthetic_fixture(
     *,
     num_layers: int = 2,
     num_experts: int = 8,
@@ -68,7 +68,7 @@ def _make_bvt33_synthetic_fixture(
     atom_inter: int = 128,
     lcm_shards: int = 2,
 ):
-    """Build deterministic multi-layer LCM=2 synthetic BVT33 atom payloads.
+    """Build deterministic multi-layer LCM=2 synthetic BVT atom payloads.
 
     Layer 0 intentionally omits rate class (6, 6), which appears only in Layer 1,
     exercising the global cross-layer rate-class superset contract.
@@ -95,7 +95,7 @@ def _make_bvt33_synthetic_fixture(
             off1 = 0
             off2 = 0
             for e, (r1, r2) in enumerate(pairs):
-                w1_b, w2_b = bvt33_rate_w1_w2_bytes(
+                w1_b, w2_b = bvt_rate_w1_w2_bytes(
                     hidden_size, atom_inter, r1, r2, gated=True
                 )
                 w1_offs.append(off1)
@@ -136,8 +136,8 @@ def _make_bvt33_synthetic_fixture(
                 "apply_h128_in": "1",
                 "apply_h128_mid": "1",
                 "w2_output_h512_fused": "0",
-                "rate_ids": list(BVT33_N32K64_RATE_IDS),
-                "rate_k_step": list(BVT33_N32K64_RATE_K_STEP),
+                "rate_ids": list(BVT_N32K64_RATE_IDS),
+                "rate_k_step": list(BVT_N32K64_RATE_K_STEP),
             }
             atom_data[(layer_idx, atom_rank)] = {
                 "tensors": {
@@ -156,15 +156,15 @@ def _make_bvt33_synthetic_fixture(
     return global_classes, atom_data
 
 
-def test_bvt33_rate_byte_math_and_4k_alignment() -> None:
+def test_bvt_rate_byte_math_and_4k_alignment() -> None:
     """Verify exact 4 KiB-aligned byte sizes and C=1/C=2 layout math for DS4.1 geometry."""
     H = 5120
     atom_inter = 1152  # global moe_intermediate_size=2304 / bvt_tp_degree=2
 
     w1_list: list[int] = []
     w2_list: list[int] = []
-    for r1, r2 in DS41_BVT33_RATE_CLASSES:
-        w1_b, w2_b = bvt33_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
+    for r1, r2 in DS41_BVT_RATE_CLASSES:
+        w1_b, w2_b = bvt_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
         assert w1_b == DS41_EXPECTED_W1_BYTES[r1]
         assert w2_b == DS41_EXPECTED_W2_BYTES[r2]
         assert w1_b % ALIGN_4K == 0
@@ -176,8 +176,8 @@ def test_bvt33_rate_byte_math_and_4k_alignment() -> None:
     atom_list = [a + b for a, b in zip(w1_list, w2_list, strict=True)]
     for atoms_per_expert in (1, 2):
         rate_bytes = tuple(atoms_per_expert * b for b in atom_list)
-        layout = Bvt33SlabLayout(
-            rate_classes=DS41_BVT33_RATE_CLASSES,
+        layout = BvtSlabLayout(
+            rate_classes=DS41_BVT_RATE_CLASSES,
             rate_w1_bytes=tuple(w1_list),
             rate_w2_bytes=tuple(w2_list),
             rate_atom_bytes=tuple(atom_list),
@@ -192,7 +192,7 @@ def test_bvt33_rate_byte_math_and_4k_alignment() -> None:
         assert len(layout.rate_classes) == 7
         assert layout.atoms_per_expert == atoms_per_expert
         assert layout.atom_intermediate_size * layout.atoms_per_expert == atom_inter * atoms_per_expert
-        for cls_idx, (r1, r2) in enumerate(DS41_BVT33_RATE_CLASSES):
+        for cls_idx, (r1, r2) in enumerate(DS41_BVT_RATE_CLASSES):
             w1_b = DS41_EXPECTED_W1_BYTES[r1]
             w2_b = DS41_EXPECTED_W2_BYTES[r2]
             atom_b = w1_b + w2_b
@@ -201,7 +201,7 @@ def test_bvt33_rate_byte_math_and_4k_alignment() -> None:
             assert layout.rate_atom_bytes[cls_idx] == atom_b
             assert layout.rate_bytes[cls_idx] == atoms_per_expert * atom_b
             assert layout.rate_bytes[cls_idx] % ALIGN_4K == 0
-            # Verify C=1 and C=2 slot offset math matches CUDA kernel bind_bvt33_expert_offsets.
+            # Verify C=1 and C=2 slot offset math matches CUDA kernel bind_bvt_expert_offsets.
             base = (65 << 30) + cls_idx * layout.rate_bytes[cls_idx]
             w1_0 = base
             w2_0 = base + layout.rate_w1_bytes[cls_idx]
@@ -213,13 +213,13 @@ def test_bvt33_rate_byte_math_and_4k_alignment() -> None:
                 assert w2_1 - w1_1 == w1_b
                 assert (w2_1 + w2_b) - base == layout.rate_bytes[cls_idx]
 
-    assert bvt33_min_dummy_pool_bytes(layout.rate_bytes) >= (
+    assert bvt_min_dummy_pool_bytes(layout.rate_bytes) >= (
         2 * (DS41_EXPECTED_W1_BYTES[6] + DS41_EXPECTED_W2_BYTES[6])
     )
 
 
-def test_offloaded_bvt33_layer_serializable_roundtrip() -> None:
-    """Verify OffloadedBvt33Layer preserves both per-atom scales and metadata across serialization."""
+def test_offloaded_bvt_layer_serializable_roundtrip() -> None:
+    """Verify OffloadedBvtLayer preserves both per-atom scales and metadata across serialization."""
     E, H, inter = 8, 256, 128
     s1_a0 = torch.randn((E, 2 * inter), dtype=torch.float16)
     s1_a1 = torch.randn((E, 2 * inter), dtype=torch.float16) + 2.0
@@ -227,14 +227,14 @@ def test_offloaded_bvt33_layer_serializable_roundtrip() -> None:
     s2_a1 = torch.randn((E, H), dtype=torch.float16) - 3.0
     lut = torch.arange(8192, dtype=torch.int32).to(torch.uint16)
 
-    layer = OffloadedBvt33Layer(
+    layer = OffloadedBvtLayer(
         w1_expert_rates=torch.tensor([1, 3, 5, 6, 1, 3, 5, 6], dtype=torch.uint8),
         w2_expert_rates=torch.tensor([1, 3, 5, 6, 3, 5, 6, 6], dtype=torch.uint8),
         expert_rate_cls=torch.tensor([0, 2, 4, 6, 1, 3, 5, 6], dtype=torch.int32),
         w1_row_scales_atoms=(s1_a0, s1_a1),
         w2_row_scales_atoms=(s2_a0, s2_a1),
         lut_u16=lut,
-        rate_classes=DS41_BVT33_RATE_CLASSES,
+        rate_classes=DS41_BVT_RATE_CLASSES,
         rate_w1_bytes=(4096,) * 7,
         rate_atom_bytes=(8192,) * 7,
         bvt_meta={"tile_layout": "hyb_n32k64", "sign_xor_mode": "hash_msb_d2", "gated": True},
@@ -249,12 +249,12 @@ def test_offloaded_bvt33_layer_serializable_roundtrip() -> None:
         layer=5,
     )
     assert layer._is_offloaded_layer_scales is True
-    assert layer._is_bvt33 is True
+    assert layer._is_bvt is True
     assert not torch.equal(layer.w1_row_scales_atoms[0], layer.w1_row_scales_atoms[1])
     assert not torch.equal(layer.w2_row_scales_atoms[0], layer.w2_row_scales_atoms[1])
 
     state = layer.to_serializable_state()
-    restored = OffloadedBvt33Layer.from_serializable_state(state)
+    restored = OffloadedBvtLayer.from_serializable_state(state)
     assert restored.layer == 5
     assert restored.atoms_per_expert == 2
     assert restored.routed_scaling_factor == 1.0
@@ -268,11 +268,11 @@ def test_offloaded_bvt33_layer_serializable_roundtrip() -> None:
         assert torch.equal(restored.w2_row_scales_atoms[a], layer.w2_row_scales_atoms[a])
 
 
-def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_path: Path) -> None:
-    """Verify TP=1 pool (C=2), TP=2 pool (C=1), and TP=2 resident share canonical_bvt33_atoms/ with 0 duplication."""
+def test_canonical_bvt_lcm2_zero_duplication_across_all_three_deployments(tmp_path: Path) -> None:
+    """Verify TP=1 pool (C=2), TP=2 pool (C=1), and TP=2 resident share canonical_bvt_atoms/ with 0 duplication."""
     num_layers, num_experts, H, atom_inter = 2, 8, 512, 128
     global_inter = 2 * atom_inter
-    global_classes, atom_data = _make_bvt33_synthetic_fixture(
+    global_classes, atom_data = _make_bvt_synthetic_fixture(
         num_layers=num_layers,
         num_experts=num_experts,
         hidden_size=H,
@@ -281,7 +281,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
     )
     extents_dir = tmp_path / "shared_extents"
     manifest_sha = "b" * 64
-    ckpt_key = "ckpt-bvt33-test-key"
+    ckpt_key = "ckpt-bvt-test-key"
 
     load_weight_calls: list[tuple[int, int, bool]] = []
 
@@ -297,7 +297,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
         }
         return slim, dict(rec["metadata"])
 
-    # --- Deployment 1: TP=1 pool (C=2 atoms per expert, creates canonical_bvt33_atoms/) ---
+    # --- Deployment 1: TP=1 pool (C=2 atoms per expert, creates canonical_bvt_atoms/) ---
     cfg_tp1 = TieredMoeConfig(
         num_layers=num_layers,
         num_experts=num_experts,
@@ -317,7 +317,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
         bvt_rate_classes=global_classes,
     )
     tp1_layers = [
-        packer_tp1.ingest_bvt33_layer(
+        packer_tp1.ingest_bvt_layer(
             li,
             _loader,
             global_intermediate_size=global_inter,
@@ -328,7 +328,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
         )
         for li in range(num_layers)
     ]
-    assert packer_tp1.uses_canonical_bvt33_atoms
+    assert packer_tp1.uses_canonical_bvt_atoms
     packer_tp1.finalize()
     packer_tp1.close()
 
@@ -339,7 +339,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
         assert torch.equal(lay.w1_row_scales_atoms[0], atom_data[(li, 0)]["tensors"]["w1_row_scales"])
         assert torch.equal(lay.w1_row_scales_atoms[1], atom_data[(li, 1)]["tensors"]["w1_row_scales"])
 
-    canon_dir = extents_dir / "canonical_bvt33_atoms"
+    canon_dir = extents_dir / "canonical_bvt_atoms"
     assert (canon_dir / "atom_00.manifest.json").is_file()
     assert (canon_dir / "atom_01.manifest.json").is_file()
     seg_files_after_tp1 = sorted(str(p.relative_to(extents_dir)) for p in canon_dir.rglob("atom_*_seg_*.bin"))
@@ -363,7 +363,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
                 t = atom_data[(li, rk)]["tensors"]
                 r1 = int(t["w1_expert_rates"][e].item())
                 r2 = int(t["w2_expert_rates"][e].item())
-                w1_b, w2_b = bvt33_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
+                w1_b, w2_b = bvt_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
                 o1 = int(t["w1_expert_offsets"][e].item())
                 o2 = int(t["w2_expert_offsets"][e].item())
                 expected = bytes(t["w1_codes"][o1 : o1 + w1_b].numpy().tobytes()) + bytes(
@@ -372,7 +372,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
                 assert ln == len(expected)
                 assert sbytes[off : off + ln] == expected
 
-    # --- Deployment 2: TP=2 pool (C=1 atom per rank) reuses canonical_bvt33_atoms/ with load_weights=False ---
+    # --- Deployment 2: TP=2 pool (C=1 atom per rank) reuses canonical_bvt_atoms/ with load_weights=False ---
     load_weight_calls.clear()
     for rk in (0, 1):
         cfg_tp2 = TieredMoeConfig(
@@ -394,7 +394,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
             bvt_rate_classes=global_classes,
         )
         tp2_layers = [
-            packer_tp2.ingest_bvt33_layer(
+            packer_tp2.ingest_bvt_layer(
                 li,
                 _loader,
                 global_intermediate_size=global_inter,
@@ -417,7 +417,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
     assert all(not lw for _, _, lw in load_weight_calls)
     assert sorted(str(p.relative_to(extents_dir)) for p in canon_dir.rglob("atom_*_seg_*.bin")) == seg_files_after_tp1
 
-    # --- Deployment 3: TP=2 resident attaches directly to shared canonical_bvt33_atoms/ ---
+    # --- Deployment 3: TP=2 resident attaches directly to shared canonical_bvt_atoms/ ---
     for rk in (0, 1):
         cfg_res = TieredMoeConfig(
             num_layers=num_layers,
@@ -443,7 +443,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
             t_in = atom_data[(li, rk)]["tensors"]
             # Clone to verify in-place rate-group reordering is 0-ULP bit-exact per expert.
             rt = SimpleNamespace(
-                is_bvt33_pair8k=True,
+                is_bvt_pair8k=True,
                 hidden=H,
                 intermediate=atom_inter,
                 experts=num_experts,
@@ -451,7 +451,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
                 tile_layout="hyb_n32k64",
                 sign_xor_mode="hash_msb_d2",
                 sidecar_manifest_sha256=manifest_sha,
-                rate_k_step=BVT33_N32K64_RATE_K_STEP,
+                rate_k_step=BVT_N32K64_RATE_K_STEP,
                 w1_codes=t_in["w1_codes"].clone(),
                 w2_codes=t_in["w2_codes"].clone(),
                 w1_expert_offsets=t_in["w1_expert_offsets"].clone(),
@@ -463,19 +463,19 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
             for e in range(num_experts):
                 r1 = int(rt.w1_expert_rates[e].item())
                 r2 = int(rt.w2_expert_rates[e].item())
-                w1_b, w2_b = bvt33_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
+                w1_b, w2_b = bvt_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
                 o1 = int(rt.w1_expert_offsets[e].item())
                 o2 = int(rt.w2_expert_offsets[e].item())
                 per_e.append((rt.w1_codes[o1 : o1 + w1_b].clone(), rt.w2_codes[o2 : o2 + w2_b].clone()))
             orig_expert_bytes.append(per_e)
-            packer_res._attach_resident_bvt33_layer(li, rt)
+            packer_res._attach_resident_bvt_layer(li, rt)
             resident_rts.append(rt)
 
             # Every expert's w1 and w2 bytes must match 0-ULP after in-place rate-group reorder.
             for e in range(num_experts):
                 r1 = int(rt.w1_expert_rates[e].item())
                 r2 = int(rt.w2_expert_rates[e].item())
-                w1_b, w2_b = bvt33_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
+                w1_b, w2_b = bvt_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
                 o1 = int(rt.w1_expert_offsets[e].item())
                 o2 = int(rt.w2_expert_offsets[e].item())
                 assert torch.equal(rt.w1_codes[o1 : o1 + w1_b], per_e[e][0])
@@ -487,7 +487,7 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
         zero_ranges = packer_res.resident_zero_ranges()
         assert len(zero_ranges) == 2 * num_layers
 
-        # Verify build_strided_initializers reconstructs exact w1_codes and w2_codes from canonical_bvt33_atoms/!
+        # Verify build_strided_initializers reconstructs exact w1_codes and w2_codes from canonical_bvt_atoms/!
         specs = packer_res.build_strided_initializers()
         # <= len(global_classes) specs per layer (1 combined (w1, w2) StridedInitializerSpec per non-empty rate class).
         assert 0 < len(specs) <= num_layers * len(global_classes)
@@ -527,22 +527,22 @@ def test_canonical_bvt33_lcm2_zero_duplication_across_all_three_deployments(tmp_
     assert sorted(str(p.relative_to(extents_dir)) for p in canon_dir.rglob("atom_*_seg_*.bin")) == seg_files_after_tp1
 
 
-def test_flashinfer_pr_fi3_bvt33_cpu_contract() -> None:
-    """Verify exact CPU import & API alignment with FlashInfer PR-FI-3 external-pool BVT33."""
-    bvt_mod = pytest.importorskip("b12x.moe._shared.p8.bvt33.runtime")
+def test_flashinfer_pr_fi3_bvt_cpu_contract() -> None:
+    """Verify exact CPU import & API alignment with FlashInfer PR-FI-3 external-pool BVT."""
+    bvt_mod = pytest.importorskip("b12x.moe._shared.p8.bvt.runtime")
     p8_mod = pytest.importorskip("b12x.moe.fused_moe.trellismx_p8")
 
-    if not hasattr(bvt_mod, "Bvt33Pair8kMultiAtomTPMoE") or not hasattr(
-        p8_mod, "prepare_bvt33_external_experts"
+    if not hasattr(bvt_mod, "BvtMultiAtomTPMoE") or not hasattr(
+        p8_mod, "prepare_bvt_external_experts"
     ):
-        pytest.skip("requires FlashInfer #1009 BVT33 external-pool runtime")
-    Bvt33Pair8kNativeTPMoE = bvt_mod.Bvt33Pair8kNativeTPMoE
-    Bvt33Pair8kMultiAtomTPMoE = bvt_mod.Bvt33Pair8kMultiAtomTPMoE
-    prepare_bvt33_external_experts = p8_mod.prepare_bvt33_external_experts
-    bvt33_attachment = p8_mod.bvt33_attachment
+        pytest.skip("requires FlashInfer #1009 BVT external-pool runtime")
+    BvtNativeTPMoE = bvt_mod.BvtNativeTPMoE
+    BvtMultiAtomTPMoE = bvt_mod.BvtMultiAtomTPMoE
+    prepare_bvt_external_experts = p8_mod.prepare_bvt_external_experts
+    bvt_attachment = p8_mod.bvt_attachment
 
     E, H, atom_inter, top_k = 8, 512, 128, 2
-    _, atom_data = _make_bvt33_synthetic_fixture(
+    _, atom_data = _make_bvt_synthetic_fixture(
         num_layers=2, num_experts=E, hidden_size=H, atom_inter=atom_inter, lcm_shards=2
     )
     pool = torch.zeros((4 * 1024 * 1024,), dtype=torch.uint8, device="cpu")
@@ -556,7 +556,7 @@ def test_flashinfer_pr_fi3_bvt33_cpu_contract() -> None:
             "w2_row_scales": rec["tensors"]["w2_row_scales"],
             "pair8k_lut_u16": rec["tensors"]["pair8k_lut_u16"],
         }
-        rt = Bvt33Pair8kNativeTPMoE(
+        rt = BvtNativeTPMoE(
             tensors,
             dict(rec["metadata"], rank=str(rk), tp_size="2", num_experts=str(E)),
             layer=0,
@@ -581,17 +581,17 @@ def test_flashinfer_pr_fi3_bvt33_cpu_contract() -> None:
         atoms.append(rt)
 
     # Single-atom C=1 prepared bundle (TP=2 pool)
-    prep_c1 = prepare_bvt33_external_experts(
+    prep_c1 = prepare_bvt_external_experts(
         atoms[0], top_k=top_k, routed_scaling_factor=1.0, global_intermediate_size=2 * atom_inter
     )
-    assert bvt33_attachment(prep_c1) is not None
-    assert _bvt33_runtime(prep_c1) is atoms[0]
-    assert _is_bvt33_layer(prep_c1) is True
+    assert bvt_attachment(prep_c1) is not None
+    assert _bvt_runtime(prep_c1) is atoms[0]
+    assert _is_bvt_layer(prep_c1) is True
     assert _trellismx_p8_runtime(prep_c1) is None
-    assert _is_bvt33_external_experts(prep_c1) is True
+    assert _is_bvt_external_experts(prep_c1) is True
 
     # Multi-atom C=2 prepared bundle (TP=1 pool)
-    multi = Bvt33Pair8kMultiAtomTPMoE(atoms, tp_rank=0, world_size=1)
+    multi = BvtMultiAtomTPMoE(atoms, tp_rank=0, world_size=1)
     assert multi.num_atoms == 2
     assert multi.is_external_stream_pool is True
     assert multi.total_inter == 2 * atom_inter
@@ -602,21 +602,21 @@ def test_flashinfer_pr_fi3_bvt33_cpu_contract() -> None:
     assert not torch.equal(multi.w1_scales_atoms[0], multi.w1_scales_atoms[1])
     multi.bind_external_stream_pool(pool)
 
-    prep_c2 = prepare_bvt33_external_experts(
+    prep_c2 = prepare_bvt_external_experts(
         multi, top_k=top_k, routed_scaling_factor=1.0, global_intermediate_size=2 * atom_inter
     )
-    assert bvt33_attachment(prep_c2) is not None
-    assert _bvt33_runtime(prep_c2) is multi
-    assert _is_bvt33_layer(prep_c2) is True
+    assert bvt_attachment(prep_c2) is not None
+    assert _bvt_runtime(prep_c2) is multi
+    assert _is_bvt_layer(prep_c2) is True
     assert _trellismx_p8_runtime(prep_c2) is None
-    assert _is_bvt33_external_experts(prep_c2) is True
+    assert _is_bvt_external_experts(prep_c2) is True
 
 
-def test_bvt33_custom_ops_fake_tensor_mode() -> None:
-    """Verify register_fake / FakeTensorMode tracing for all 5 BVT33 tiered MoE custom ops."""
+def test_bvt_custom_ops_fake_tensor_mode() -> None:
+    """Verify register_fake / FakeTensorMode tracing for all 5 BVT tiered MoE custom ops."""
     E, M, K, R = 16, 4, 6, 7
     S_active = 32
-    handle = register_bvt33_runtime(SimpleNamespace(name="dummy"))
+    handle = register_bvt_runtime(SimpleNamespace(name="dummy"))
 
     with FakeTensorMode():
         dir_meta = torch.zeros((64,), dtype=torch.int32)
@@ -647,21 +647,21 @@ def test_bvt33_custom_ops_fake_tensor_mode() -> None:
         wave_n_cmds = torch.zeros((32,), dtype=torch.int32)
         active_flag = torch.zeros((1,), dtype=torch.int32)
 
-        # C=1 and C=2 bind_bvt33_hits + wait_and_bind_bvt33 (misses_only=0 and 1)
+        # C=1 and C=2 bind_bvt_hits + wait_and_bind_bvt (misses_only=0 and 1)
         for w1_1, w2_1 in ((None, None), (w1_off_1, w2_off_1)):
-            _op_bind_bvt33_hits(
+            _op_bind_bvt_hits(
                 dir_meta, active_count, active_reads,
                 vram_slot_byte_off, expert_rate_all, rate_w1_bytes, rate_atom_bytes,
                 w1_off_0, w2_off_0, local_ids, 0, E, "/tmp/fake", w1_1, w2_1,
             )
             for misses_only in (0, 1):
-                _op_wait_and_bind_bvt33(
+                _op_wait_and_bind_bvt(
                     dir_meta, state_reads, active_count, active_reads,
                     vram_slot_byte_off, expert_rate_all, rate_w1_bytes, rate_atom_bytes,
                     w1_off_0, w2_off_0, local_ids, out, 0, E, "/tmp/fake",
                     w1_1, w2_1, misses_only,
                 )
-            _op_bvt33_tiled_plan(
+            _op_bvt_tiled_plan(
                 dir_meta, state_reads, local_ids, local_weights, None,
                 local_ids, local_weights, cold_experts, cold_count,
                 wave_slots, wave_comp, wave_cookies, wave_rslots,
@@ -670,7 +670,7 @@ def test_bvt33_custom_ops_fake_tensor_mode() -> None:
                 w1_off_0, w2_off_0, 0, E, 16, "/tmp/fake",
                 w1_1, w2_1, wave_n_cmds, 2 if w1_1 is not None else 1,
             )
-            _op_bvt33_tiled_wave_prepare(
+            _op_bvt_tiled_wave_prepare(
                 dir_meta, state_reads, out, local_ids, local_weights, None,
                 local_ids, local_weights, active_flag, active_count, active_reads,
                 cold_experts, cold_count, wave_slots, wave_comp, wave_cookies, wave_rslots,
@@ -679,13 +679,13 @@ def test_bvt33_custom_ops_fake_tensor_mode() -> None:
                 w1_off_0, w2_off_0, 0, E, 0, 16, "/tmp/fake",
                 w1_1, w2_1, wave_n_cmds, 2 if w1_1 is not None else 1,
             )
-        _op_bvt33_external_moe_run(
+        _op_bvt_external_moe_run(
             x, local_weights, local_ids, out, scratch, [w1_off_0], handle, False, True,
         )
 
 
 def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
-    """Verify DS4.1 recipe/bootstrap/weights policy for BVT33 TP=2 resident + TP=2/TP=1 pool."""
+    """Verify DS4.1 recipe/bootstrap/weights policy for BVT TP=2 resident + TP=2/TP=1 pool."""
     # 1. BvtCheckpointSource.require_supported_world_size
     src = BvtCheckpointSource(
         root_dir=tmp_path,
@@ -796,8 +796,8 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
     )
     assert cfg_tp1_ok.bvt_tp_degree == 2
 
-    # 4. _annotate_bvt33_experts marks per-atom scales/codes/offsets Opaque and rates/LUT Replicated.
-    lay = OffloadedBvt33Layer(
+    # 4. _annotate_bvt_experts marks per-atom scales/codes/offsets Opaque and rates/LUT Replicated.
+    lay = OffloadedBvtLayer(
         w1_expert_rates=torch.zeros((8,), dtype=torch.uint8),
         w2_expert_rates=torch.zeros((8,), dtype=torch.uint8),
         expert_rate_cls=torch.zeros((8,), dtype=torch.int32),
@@ -810,7 +810,7 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
             torch.ones((8, 128), dtype=torch.float16),
         ),
         lut_u16=torch.zeros((8192,), dtype=torch.uint16),
-        rate_classes=DS41_BVT33_RATE_CLASSES,
+        rate_classes=DS41_BVT_RATE_CLASSES,
         rate_w1_bytes=(4096,) * 7,
         rate_atom_bytes=(8192,) * 7,
         bvt_meta={},
@@ -824,7 +824,7 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
         routed_scaling_factor=1.0,
         layer=0,
     )
-    _annotate_bvt33_experts(lay)
+    _annotate_bvt_experts(lay)
     assert isinstance(partition_of(lay.w1_row_scales_atoms[0]), Opaque)
     assert isinstance(partition_of(lay.w1_row_scales_atoms[1]), Opaque)
     assert isinstance(partition_of(lay.w2_row_scales_atoms[0]), Opaque)
@@ -834,18 +834,18 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
     assert isinstance(partition_of(lay.lut_u16), Replicated)
 
 
-def test_bvt33_host_pool_aligns_up_to_2mib_hugepage(tmp_path: Path) -> None:
+def test_bvt_host_pool_aligns_up_to_2mib_hugepage(tmp_path: Path) -> None:
     """Auto max_host_pool_bytes rounds up to 2 MiB so hugepage floor-alignment keeps 100% RAM backing."""
     from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout
     from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
 
     align_2m = 2 << 20
-    # Exact DS-4.1 BVT33 total_model_bytes (160.2967 GiB): 1.83 MiB past a 2 MiB boundary.
+    # Exact DS-4.1 BVT total_model_bytes (160.2967 GiB): 1.83 MiB past a 2 MiB boundary.
     unaligned_total = 172_117_278_720
     assert unaligned_total % align_2m != 0
 
-    bvt_layout = Bvt33SlabLayout(
-        rate_classes=DS41_BVT33_RATE_CLASSES,
+    bvt_layout = BvtSlabLayout(
+        rate_classes=DS41_BVT_RATE_CLASSES,
         rate_w1_bytes=(2_949_120,) * 7,
         rate_w2_bytes=(1_474_560,) * 7,
         rate_atom_bytes=(4_423_680,) * 7,
@@ -908,16 +908,16 @@ def test_bvt33_host_pool_aligns_up_to_2mib_hugepage(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(
-    not os.environ.get("BVT33_RELEASE_CKPT_DIR")
-    or not (Path(os.environ["BVT33_RELEASE_CKPT_DIR"]) / "bvt_manifest.json").is_file(),
-    reason="BVT33_RELEASE_CKPT_DIR not set to a BVT33 checkpoint",
+    not os.environ.get("BVT_RELEASE_CKPT_DIR")
+    or not (Path(os.environ["BVT_RELEASE_CKPT_DIR"]) / "bvt_manifest.json").is_file(),
+    reason="BVT_RELEASE_CKPT_DIR not set to a BVT checkpoint",
 )
 def test_release_ckpt_scan_bvt_rate_classes() -> None:
-    """Optional pure-CPU smoke test verifying all 40 layers of a BVT33 checkpoint share 7 rate classes."""
-    ckpt = Path(os.environ["BVT33_RELEASE_CKPT_DIR"])
+    """Optional pure-CPU smoke test verifying all 40 layers of a BVT checkpoint share 7 rate classes."""
+    ckpt = Path(os.environ["BVT_RELEASE_CKPT_DIR"])
     src = detect_bvt_checkpoint(ckpt, world_size=1, allow_multi_atom=True)
     assert src is not None
     assert src.tp_degree == 2
     assert len(src.layers) == 40
     classes = scan_bvt_rate_classes(src, verify_ranks=True)
-    assert classes == DS41_BVT33_RATE_CLASSES
+    assert classes == DS41_BVT_RATE_CLASSES

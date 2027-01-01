@@ -514,6 +514,23 @@ def test_deepseek41_bvt_config_block_size_policy_and_record_tensors(tmp_path: Pa
     assert prep_cfg.policy.decode.persistent_decode is True
     with pytest.raises(ValueError):
         PreparationConfig(parameters=params, devices=(0, 1, 2, 3), is_sm121=False, bvt_tp_degree=2)
+    # Online TP-splitting widens allowed world sizes via bvt_supported_world_sizes while still rejecting unaligned TP=4.
+    prep_split = PreparationConfig(
+        parameters=DeepSeek41Parameters(),
+        devices=(0, 1, 2),
+        is_sm121=False,
+        bvt_tp_degree=1,
+        bvt_supported_world_sizes=(1, 2, 3, 6),
+    )
+    assert prep_split.bvt_supported_world_sizes == (1, 2, 3, 6)
+    with pytest.raises(ValueError):
+        PreparationConfig(
+            parameters=DeepSeek41Parameters(),
+            devices=(0, 1, 2, 3),
+            is_sm121=False,
+            bvt_tp_degree=1,
+            bvt_supported_world_sizes=(1, 2, 3, 6),
+        )
 
     # 4. record_routed_expert_tensors records p8.runtime.persistent_tensors.
     recorded: list[torch.Tensor] = []
@@ -861,7 +878,7 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
         f"{prefix}.w2_expert_offsets": torch.zeros((2,), dtype=torch.int64),
         f"{prefix}.w2_expert_rates": torch.zeros((2,), dtype=torch.uint8),
         f"{prefix}.w2_row_scales": torch.full((2, 8), 2.0, dtype=torch.float16),
-        f"{prefix}.codebook_lut_u16": torch.zeros((8,), dtype=torch.uint16),
+        f"{prefix}.codebook_lut_u16": torch.zeros((16,), dtype=torch.uint16),
     }
     save_file(shard_tensors, str(root / shard_name))
     (root / "config.json").write_text(
@@ -985,11 +1002,11 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
         )
         return _FakePrepared(runtime=runtime, _impl=impl)
 
-    fake_bvt33_rt_mod = ModuleType("b12x.moe._shared.p8.bvt33.runtime")
-    fake_bvt33_rt_mod.Bvt33Pair8kNativeTPMoE = _FakeRuntime
+    fake_bvt_rt_mod = ModuleType("b12x.moe._shared.p8.bvt.runtime")
+    fake_bvt_rt_mod.BvtNativeTPMoE = _FakeRuntime
     fake_tmx_p8_mod = ModuleType("b12x.moe.fused_moe.trellismx_p8")
     fake_tmx_p8_mod.prepare_trellismx_bvt32_experts = _fake_prepare
-    monkeypatch.setitem(sys.modules, "b12x.moe._shared.p8.bvt33.runtime", fake_bvt33_rt_mod)
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.p8.bvt.runtime", fake_bvt_rt_mod)
     monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_tmx_p8_mod)
 
     prepared = bvt_moe_mod.load_bvt_pair8k_layer(
@@ -1039,3 +1056,126 @@ def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scale
             local_intermediate_size=4,
             global_intermediate_size=4,
         )
+
+
+def test_deepseek41_universal_tp1_bvt_online_split_policy_and_validation(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes.deepseek41.recipe import (
+        DeepSeek41Parameters,
+        RECIPE,
+        _inspect_trellismx_replacement,
+    )
+
+    root = tmp_path / "ds41_bvt_tp1_universal"
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "deepseek_v41",
+        "quantization_config": {
+            "quant_method": "bvt",
+            "codec_contract": "bvt_pair_e4m3_v1",
+            "format": "bvt_v4_n32k64",
+            "codebook": "hyb_e4m3",
+            "tp_degree": 1,
+            "tile_layout": "hyb_n32k64",
+            "sign_xor_mode": "hash_msb_d2",
+            "w1_sign_xor_mode": "hash_msb_d2",
+            "w2_sign_xor_mode": "pair_msb_swap",
+            "bvt_manifest": "bvt_manifest.json",
+            "lut": {"tensor_name": "codebook_lut_u16", "lut_entries": 4096, "num_luts": 1},
+            "w2_lut": {"tensor_name": "w2_codebook_lut_u16", "lut_entries": 4096, "num_luts": 1},
+        },
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (root / "bvt_layer_00_r0.safetensors").write_bytes(b"0" * 128)
+    manifest = {
+        "schema": "bvt_hf_standalone_v1",
+        "codec_contract": "bvt_pair_e4m3_v1",
+        "format": "bvt_v4_n32k64",
+        "codebook": "hyb_e4m3",
+        "tp_degree": 1,
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": "hash_msb_d2",
+        "w1_sign_xor_mode": "hash_msb_d2",
+        "w2_sign_xor_mode": "pair_msb_swap",
+        "apply_h128_mid": True,
+        "num_experts": 384,
+        "hidden_in": 5120,
+        "intermediate": 2304,
+        "lut": cfg["quantization_config"]["lut"],
+        "w2_lut": cfg["quantization_config"]["w2_lut"],
+        "shards": [
+            {
+                "layer": 0,
+                "rank": 0,
+                "file": "bvt_layer_00_r0.safetensors",
+                "key_mapping": {
+                    k: f"l0.{k}"
+                    for k in (
+                        "w1_codes",
+                        "w1_expert_offsets",
+                        "w1_expert_rates",
+                        "w1_row_scales",
+                        "w2_codes",
+                        "w2_expert_offsets",
+                        "w2_expert_rates",
+                        "w2_row_scales",
+                        "codebook_lut_u16",
+                        "w2_codebook_lut_u16",
+                    )
+                },
+                "meta": {
+                    "byte_ledger": {
+                        "total_resident_bytes": 12_000_000,
+                        "w2_row_scales_bytes": 3_000_000,
+                        "metadata_bytes": 6_000,
+                        "lut_bytes": 8192,
+                        "w2_lut_bytes": 8192,
+                    }
+                },
+            }
+        ],
+    }
+    (root / "bvt_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    inspected = _inspect_trellismx_replacement(root, RECIPE.checkpoints[0])
+    assert inspected is not None
+    assert inspected.bvt_tp_degree == 1
+    # DeepSeek V4.1 I=2304 with apply_h128_mid=True supports TP=1,2,3,6 and rejects TP=4.
+    assert inspected.bvt_supported_world_sizes == (1, 2, 3, 6)
+    rank_bytes = dict(inspected.bvt_rank_bytes_by_world)
+    assert set(rank_bytes.keys()) == {1, 2, 3, 6}
+    assert rank_bytes[1] > rank_bytes[2] > rank_bytes[3] > rank_bytes[6]
+
+    params = DeepSeek41Parameters()
+    fake_gpu = SimpleNamespace(
+        index=0, capability=(12, 0), total_bytes=96 << 30, free_bytes=90 << 30, integrated=False
+    )
+    ctx_tp2 = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected, root=params, gpus=(fake_gpu, fake_gpu), world_size=2
+    )
+    assert params.filter_world_sizes((1, 2, 3, 4, 6), ctx_tp2) == (1, 2, 3, 6)
+    params.validate(ctx_tp2)
+    # Splitting TP=1 -> TP=2 adds back un-divided replicated bytes (w2_row_scales + metadata + W1/W2 LUTs).
+    base_tp2 = RECIPE.base_weights_bytes(inspected, 2, params.speculation)
+    adj_tp2 = params.adjust_weights_bytes(base_tp2, ctx_tp2)
+    replicated_extra_tp2 = rank_bytes[2] - (inspected.trellismx_sidecar_bytes // 2)
+    assert replicated_extra_tp2 > 0
+    ctx_tp2_no_table = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=replace(inspected, bvt_rank_bytes_by_world=None),
+        root=params,
+        gpus=(fake_gpu, fake_gpu),
+        world_size=2,
+    )
+    adj_tp2_no_table = params.adjust_weights_bytes(base_tp2, ctx_tp2_no_table)
+    assert adj_tp2 - adj_tp2_no_table == replicated_extra_tp2
+
+    ctx_tp4 = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected, root=params, gpus=(fake_gpu,) * 4, world_size=4
+    )
+    with pytest.raises(UsageError, match="compatible tensor-parallel sizes"):
+        params.validate(ctx_tp4)

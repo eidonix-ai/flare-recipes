@@ -1016,7 +1016,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     }
 }
 
-template <bool IS_BVT33>
+template <bool IS_BVT>
 __global__ void tiered_moe_trellis_tiled_plan_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1082,9 +1082,9 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
 
     if (dir_meta[0] <= 0) {
         for (int e = tid; e < E; e += 256) {
-            if constexpr (IS_BVT33) {
+            if constexpr (IS_BVT) {
                 const int32_t cls = expert_rate_all[layer * E + e];
-                bind_bvt33_expert_offsets(
+                bind_bvt_expert_offsets(
                     e, 0LL, rate_w1_bytes[cls], rate_atom_bytes[cls],
                     layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
             } else {
@@ -1146,9 +1146,9 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
             const int32_t vs = vram_slot[idx];
             if (vs >= 0) {
                 const int64_t byte_off = static_cast<int64_t>(slot_byte_off(vs, slab_bytes, vram_slot_byte_off));
-                if constexpr (IS_BVT33) {
+                if constexpr (IS_BVT) {
                     const int32_t cls = expert_rate_all[idx];
-                    bind_bvt33_expert_offsets(
+                    bind_bvt_expert_offsets(
                         e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
                         layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
                 } else {
@@ -1235,16 +1235,16 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
         if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;
         const int32_t vs = vram_slot[idx];
         const bool ready_hit = (vs >= 0)
-            && (IS_BVT33 || vram_slot_needs_unpack == nullptr || vram_slot_needs_unpack[vs] == 0);
+            && (IS_BVT || vram_slot_needs_unpack == nullptr || vram_slot_needs_unpack[vs] == 0);
         if (ready_hit) {
             vram_pin_step[vs] = step_clock;
             vram_last_use[vs] = step_clock;
             int32_t rs_hit = ram_slot[idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             const int64_t byte_off = static_cast<int64_t>(slot_byte_off(vs, slab_bytes, vram_slot_byte_off));
-            if constexpr (IS_BVT33) {
+            if constexpr (IS_BVT) {
                 const int32_t cls = expert_rate_all[idx];
-                bind_bvt33_expert_offsets(
+                bind_bvt_expert_offsets(
                     e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
                     layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
             } else {
@@ -1303,7 +1303,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     }
 }
 
-template <bool IS_BVT33>
+template <bool IS_BVT>
 __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1453,9 +1453,9 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
             active_expert_ids[u] = e;
             gather_src_slots[u] = s;
             const int64_t byte_off = static_cast<int64_t>(slot_byte_off(s, slab_bytes, vram_slot_byte_off));
-            if constexpr (IS_BVT33) {
+            if constexpr (IS_BVT) {
                 const int32_t cls = expert_rate_all[idx];
-                bind_bvt33_expert_offsets(
+                bind_bvt_expert_offsets(
                     e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
                     layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
             } else {
@@ -1730,7 +1730,7 @@ void tiered_moe_add_bf16_if_active(
         numel);
 }
 
-void tiered_moe_bvt33_tiled_plan(
+void tiered_moe_bvt_tiled_plan(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
     torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
@@ -1763,11 +1763,11 @@ void tiered_moe_bvt33_tiled_plan(
 ) {
     TORCH_CHECK(
         w1_offsets_1.has_value() == w2_offsets_1.has_value(),
-        "tiered_moe_bvt33_tiled_plan: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
+        "tiered_moe_bvt_tiled_plan: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
-        atoms_per_expert, 0, 0, "tiered_moe_bvt33_tiled_plan", true);
+        atoms_per_expert, 0, 0, "tiered_moe_bvt_tiled_plan", true);
     uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
-        comp_slot_expected, dev_comp, "tiered_moe_bvt33_tiled_plan");
+        comp_slot_expected, dev_comp, "tiered_moe_bvt_tiled_plan");
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
@@ -1810,7 +1810,7 @@ void tiered_moe_bvt33_tiled_plan(
         layer, E, T_cap, top_k, wave_cap, atom_cfg);
 }
 
-void tiered_moe_bvt33_tiled_wave_prepare(
+void tiered_moe_bvt_tiled_wave_prepare(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
     torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
@@ -1842,11 +1842,11 @@ void tiered_moe_bvt33_tiled_wave_prepare(
     (void)ram_owner;
     TORCH_CHECK(
         w1_offsets_1.has_value() == w2_offsets_1.has_value(),
-        "tiered_moe_bvt33_tiled_wave_prepare: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
+        "tiered_moe_bvt_tiled_wave_prepare: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
-        atoms_per_expert, 0, 0, "tiered_moe_bvt33_tiled_wave_prepare", true);
+        atoms_per_expert, 0, 0, "tiered_moe_bvt_tiled_wave_prepare", true);
     uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
-        comp_slot_expected, dev_comp, "tiered_moe_bvt33_tiled_wave_prepare");
+        comp_slot_expected, dev_comp, "tiered_moe_bvt_tiled_wave_prepare");
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));

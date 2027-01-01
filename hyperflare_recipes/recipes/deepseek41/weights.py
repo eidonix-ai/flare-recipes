@@ -1146,7 +1146,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             elif self._bvt_source is not None:
                 from hyperflare_recipes.components.bvt_moe import load_bvt_atom_payload
 
-                experts = self.tiered_packer.ingest_bvt33_layer(
+                experts = self.tiered_packer.ingest_bvt_layer(
                     layer,
                     partial(load_bvt_atom_payload, self._bvt_source),
                     global_intermediate_size=text["moe_intermediate_size"],
@@ -1355,7 +1355,7 @@ _TRELLISMX_REPLICATED_ATTRS = (
 )
 
 
-_BVT33_OPAQUE_ATTRS = (
+_BVT_OPAQUE_ATTRS = (
     "w1_codes",
     "w2_codes",
     "w1_expert_offsets",
@@ -1363,7 +1363,7 @@ _BVT33_OPAQUE_ATTRS = (
     "w1_row_scales",
     "w2_row_scales",
 )
-_BVT33_OPAQUE_TUPLE_ATTRS = (
+_BVT_OPAQUE_TUPLE_ATTRS = (
     "w1_row_scales_atoms",
     "w2_row_scales_atoms",
     "w1_offsets_atoms",
@@ -1371,7 +1371,7 @@ _BVT33_OPAQUE_TUPLE_ATTRS = (
     "w1_scales_atoms",
     "w2_scales_atoms",
 )
-_BVT33_REPLICATED_ATTRS = (
+_BVT_REPLICATED_ATTRS = (
     "w1_expert_rates",
     "w2_expert_rates",
     "expert_rate_cls",
@@ -1388,14 +1388,14 @@ _BVT33_REPLICATED_ATTRS = (
 )
 
 
-def _is_resident_bvt33_experts(experts) -> bool:
-    from hyperflare_recipes.components.tiered_moe.packer import _is_bvt33_layer
+def _is_resident_bvt_experts(experts) -> bool:
+    from hyperflare_recipes.components.tiered_moe.packer import _is_bvt_layer
 
-    return _is_bvt33_layer(experts)
+    return _is_bvt_layer(experts)
 
 
-def _annotate_bvt33_experts(experts) -> None:
-    """Attach LCM partition descriptors to resident or offloaded BVT33 experts.
+def _annotate_bvt_experts(experts) -> None:
+    """Attach LCM partition descriptors to resident or offloaded BVT experts.
 
     Per-atom weights, offsets, and row scales differ across rank 0 and rank 1 and are
     annotated ``Opaque``; rank-identical rates, LUT, and boundary vectors are ``Replicated``.
@@ -1408,16 +1408,16 @@ def _annotate_bvt33_experts(experts) -> None:
     impl = getattr(experts, "_impl", None)
     if impl is not None:
         components.append(impl)
-    for attr in ("bvt33_runtime", "_bvt33_runtime"):
+    for attr in ("bvt_runtime", "_bvt_runtime"):
         rt = getattr(experts, attr, None)
         if rt is not None:
             components.append(rt)
     try:
-        from b12x.moe.fused_moe.trellismx_p8 import bvt33_attachment
+        from b12x.moe.fused_moe.trellismx_p8 import bvt_attachment
     except ImportError:
-        bvt33_attachment = None
-    if bvt33_attachment is not None:
-        att = bvt33_attachment(experts)
+        bvt_attachment = None
+    if bvt_attachment is not None:
+        att = bvt_attachment(experts)
         if att is not None and getattr(att, "runtime", None) is not None:
             components.append(att.runtime)
 
@@ -1432,17 +1432,17 @@ def _annotate_bvt33_experts(experts) -> None:
         for atom in getattr(comp, "atoms", ()) or ():
             if atom is not None:
                 components.append(atom)
-        for attr in _BVT33_OPAQUE_ATTRS:
+        for attr in _BVT_OPAQUE_ATTRS:
             tensor = getattr(comp, attr, None)
             if isinstance(tensor, torch.Tensor):
                 annotate_partition(tensor, opaque)
-        for attr in _BVT33_OPAQUE_TUPLE_ATTRS:
+        for attr in _BVT_OPAQUE_TUPLE_ATTRS:
             items = getattr(comp, attr, None)
             if isinstance(items, (tuple, list)):
                 for tensor in items:
                     if isinstance(tensor, torch.Tensor):
                         annotate_partition(tensor, opaque)
-        for attr in _BVT33_REPLICATED_ATTRS:
+        for attr in _BVT_REPLICATED_ATTRS:
             tensor = getattr(comp, attr, None)
             if isinstance(tensor, torch.Tensor):
                 annotate_partition(tensor, replicated)
@@ -1651,8 +1651,8 @@ def annotate_deepseek41_weights(
         if draft:
             if not _annotate_mul1_trellis(exp):
                 _annotate_tree(exp.experts, opaque)
-        elif getattr(exp.experts, "_is_bvt33", False):
-            _annotate_bvt33_experts(exp.experts)
+        elif getattr(exp.experts, "_is_bvt", False):
+            _annotate_bvt_experts(exp.experts)
         elif getattr(exp.experts, "_is_trellis_p8", False):
             _annotate_trellismx_experts(
                 exp.experts,
@@ -1675,8 +1675,8 @@ def annotate_deepseek41_weights(
                         tensor = getattr(impl, attr, None)
                         if isinstance(tensor, torch.Tensor):
                             annotate_partition(tensor, replicated)
-            if _is_resident_bvt33_experts(exp.experts):
-                _annotate_bvt33_experts(exp.experts)
+            if _is_resident_bvt_experts(exp.experts):
+                _annotate_bvt_experts(exp.experts)
             elif _is_resident_trellismx_experts(exp.experts):
                 _annotate_trellismx_experts(
                     exp.experts,

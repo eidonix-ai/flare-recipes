@@ -94,6 +94,8 @@ class DeepSeek41Checkpoint(Checkpoint):
     exl3_draft_replicated_bytes: int = 0
     exl3_estimate: Any | None = None
     bvt_tp_degree: int | None = None
+    bvt_supported_world_sizes: tuple[int, ...] | None = None
+    bvt_rank_bytes_by_world: tuple[tuple[int, int], ...] | None = None
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
@@ -602,7 +604,11 @@ class DeepSeek41Parameters(RecipeParameters):
             if self.tiered_moe_offload.enabled or self._is_unified_offload_export(context):
                 sizes = tuple(size for size in sizes if size > 0 and int(bvt_tp) % size == 0)
             else:
-                sizes = tuple(size for size in sizes if size == int(bvt_tp))
+                bvt_worlds = getattr(context.checkpoint, "bvt_supported_world_sizes", None)
+                if bvt_worlds is not None:
+                    sizes = tuple(size for size in sizes if size in bvt_worlds)
+                else:
+                    sizes = tuple(size for size in sizes if size == int(bvt_tp))
             if context.gpus:
                 eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
                 if not eligible_gpus:
@@ -726,11 +732,21 @@ class DeepSeek41Parameters(RecipeParameters):
                             f"DeepSeek V4.1 BVT checkpoint (bvt_tp_degree={bvt_tp}) requires TP dividing "
                             f"{bvt_tp} with --enable-offload, got TP={bvt_world}"
                         )
-                elif bvt_world != int(bvt_tp):
-                    raise UsageError(
-                        f"DeepSeek V4.1 BVT checkpoint (bvt_tp_degree={bvt_tp}) requires TP={bvt_tp} "
-                        f"for resident execution (or --enable-offload for TP dividing {bvt_tp}), got TP={bvt_world}"
-                    )
+                else:
+                    bvt_worlds = getattr(context.checkpoint, "bvt_supported_world_sizes", None)
+                    allowed_bvt = bvt_worlds if bvt_worlds is not None else (int(bvt_tp),)
+                    if int(bvt_world) not in allowed_bvt:
+                        if len(allowed_bvt) == 1:
+                            raise UsageError(
+                                f"DeepSeek V4.1 BVT checkpoint (bvt_tp_degree={bvt_tp}) requires TP={allowed_bvt[0]} "
+                                f"for resident execution (or --enable-offload for TP dividing {bvt_tp}), got TP={bvt_world}"
+                            )
+                        allowed = ", ".join(map(str, allowed_bvt))
+                        raise UsageError(
+                            f"DeepSeek V4.1 BVT checkpoint (bvt_tp_degree={bvt_tp}) does not support "
+                            f"TP={bvt_world} for resident execution; compatible tensor-parallel sizes: {allowed} "
+                            f"(or --enable-offload for TP dividing {bvt_tp})"
+                        )
         if self.dcp_enabled:
             dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
             if not (dcp_world == 1 and self._is_unified_offload_export(context)):
@@ -1146,6 +1162,22 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
+        bvt_rank_table = getattr(context.checkpoint, "bvt_rank_bytes_by_world", None)
+        bvt_total_sidecar = _trellismx_sidecar_bytes(context.checkpoint)
+        if (
+            bvt_rank_table is not None
+            and bvt_total_sidecar is not None
+            and context.world_size is not None
+            and not self.tiered_moe_offload.enabled
+        ):
+            ws_rank_bytes = dict(bvt_rank_table).get(int(context.world_size))
+            if ws_rank_bytes is not None:
+                # Base weight planner divides total sidecar bytes by world_size; add back
+                # replicated per-rank bytes (w2_row_scales, offsets, rates, LUTs) when splitting.
+                weights_bytes = max(
+                    0,
+                    weights_bytes - (bvt_total_sidecar // context.world_size) + ws_rank_bytes,
+                )
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None:
             offload_credit = policy.memory.planner_host_offload_credit(
@@ -1353,6 +1385,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         )
     bvt_tp_degree = _bvt_tp_degree(plan.checkpoint)
     bvt_manifest_sha256: str | None = None
+    bvt_supported_world_sizes = getattr(plan.checkpoint, "bvt_supported_world_sizes", None)
     if not is_exl3:
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
         from .config import TEXT_GEOMETRY
@@ -1366,6 +1399,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if bvt_src is not None:
             bvt_tp_degree = int(bvt_src.tp_degree)
             bvt_manifest_sha256 = bvt_src.manifest_sha256
+            bvt_supported_world_sizes = bvt_src.compatible_world_sizes(_DS41_WORLD_SIZES)
     if bvt_tp_degree is not None:
         if any(gpu.capability == (10, 3) for gpu in plan.gpus):
             raise UsageError(
@@ -1405,6 +1439,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         extra_config["is_exl3"] = True
     if bvt_tp_degree is not None:
         extra_config["bvt_tp_degree"] = int(bvt_tp_degree)
+        if bvt_supported_world_sizes is not None:
+            extra_config["bvt_supported_world_sizes"] = tuple(bvt_supported_world_sizes)
     if bvt_manifest_sha256 is not None:
         extra_config["bvt_manifest_sha256"] = bvt_manifest_sha256
     config = _build_preparation_config(
@@ -1504,6 +1540,8 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
         qcfg = raw_cfg.get("quantization_config")
         if isinstance(qcfg, dict) and qcfg.get("quant_method") == "bvt":
             is_local = Path(replacement.repository).is_absolute()
+            supported_bvt_worlds: tuple[int, ...] | None = None
+            bvt_rank_bytes_by_world: tuple[tuple[int, int], ...] | None = None
             try:
                 manifest_name = str(qcfg.get("bvt_manifest") or "bvt_manifest.json")
                 manifest_path = _checkpoint_file(metadata, manifest_name, label="manifest")
@@ -1515,6 +1553,16 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
                         for rk in bvt_src.ranks
                     )
                     bvt_tp = int(bvt_src.tp_degree)
+                    supported_bvt_worlds = bvt_src.compatible_world_sizes(_DS41_WORLD_SIZES)
+                    bvt_rank_bytes_by_world = tuple(
+                        (
+                            ws,
+                            estimate_bvt_rank_bytes(
+                                bvt_src, rank=0, world_size=ws, verify_files=is_local
+                            ),
+                        )
+                        for ws in supported_bvt_worlds
+                    )
                 else:
                     # Remote Hugging Face metadata-only inspection before shard/manifest download.
                     codec_contract = str(qcfg.get("codec_contract") or "").strip()
@@ -1560,6 +1608,8 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
                 **base_fields,
                 trellismx_sidecar_bytes=bvt_total_bytes,
                 bvt_tp_degree=bvt_tp,
+                bvt_supported_world_sizes=supported_bvt_worlds,
+                bvt_rank_bytes_by_world=bvt_rank_bytes_by_world,
             )
     from .trellismx import resolve_trellismx_source
 

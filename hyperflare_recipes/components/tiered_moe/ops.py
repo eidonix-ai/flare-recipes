@@ -17,14 +17,14 @@ from ignition.preparation.persistent import _ACTIVE_STORAGE
 
 _PRED_PARAMS: dict[int, tuple[float, float, float, float, float, float, float, int]] = {}
 _PRED_PARAM_HANDLES = itertools.count(1)
-_BVT33_RUNTIMES: dict[int, Any] = {}
-_BVT33_RUNTIME_HANDLES = itertools.count(1)
+_BVT_RUNTIMES: dict[int, Any] = {}
+_BVT_RUNTIME_HANDLES = itertools.count(1)
 
 
-def register_bvt33_runtime(runtime: Any) -> int:
-    """Register an external-pool BVT33 runtime behind an integer handle for AOT-safe dispatch."""
-    handle = next(_BVT33_RUNTIME_HANDLES)
-    _BVT33_RUNTIMES[handle] = runtime
+def register_bvt_runtime(runtime: Any) -> int:
+    """Register an external-pool BVT runtime behind an integer handle for AOT-safe dispatch."""
+    handle = next(_BVT_RUNTIME_HANDLES)
+    _BVT_RUNTIMES[handle] = runtime
     return handle
 
 
@@ -1278,10 +1278,10 @@ def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
 
 
 @torch.library.custom_op(
-    "flare::tiered_moe_bind_bvt33_hits",
+    "flare::tiered_moe_bind_bvt_hits",
     mutates_args=("w1_offsets_0", "w2_offsets_0", "w1_offsets_1", "w2_offsets_1", "local_ids_dep"),
 )
-def _op_bind_bvt33_hits(
+def _op_bind_bvt_hits(
     dir_meta: torch.Tensor,
     active_count: torch.Tensor,
     active_reads: list[torch.Tensor],
@@ -1299,7 +1299,7 @@ def _op_bind_bvt33_hits(
     w2_offsets_1: torch.Tensor | None = None,
 ) -> None:
     del local_ids_dep
-    _kernel_mod(cache_dir).tiered_moe_bind_bvt33_hits(
+    _kernel_mod(cache_dir).tiered_moe_bind_bvt_hits(
         dir_meta,
         active_count,
         active_reads[0],
@@ -1318,8 +1318,8 @@ def _op_bind_bvt33_hits(
     )
 
 
-@_op_bind_bvt33_hits.register_fake
-def _fake_bind_bvt33_hits(
+@_op_bind_bvt_hits.register_fake
+def _fake_bind_bvt_hits(
     dir_meta,
     active_count,
     active_reads,
@@ -1340,7 +1340,7 @@ def _fake_bind_bvt33_hits(
 
 
 @torch.library.custom_op(
-    "flare::tiered_moe_wait_and_bind_bvt33",
+    "flare::tiered_moe_wait_and_bind_bvt",
     mutates_args=(
         "dir_meta",
         "w1_offsets_0",
@@ -1350,7 +1350,7 @@ def _fake_bind_bvt33_hits(
         "local_ids_dep",
     ),
 )
-def _op_wait_and_bind_bvt33(
+def _op_wait_and_bind_bvt(
     dir_meta: torch.Tensor,
     state_reads: list[torch.Tensor],
     active_count: torch.Tensor,
@@ -1372,7 +1372,7 @@ def _op_wait_and_bind_bvt33(
 ) -> None:
     del local_ids_dep, pred_order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, _comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_bvt33(
+    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_bvt(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3], state_reads[4], state_reads[5],
         state_reads[8], state_reads[9],
@@ -1387,8 +1387,8 @@ def _op_wait_and_bind_bvt33(
     )
 
 
-@_op_wait_and_bind_bvt33.register_fake
-def _fake_wait_and_bind_bvt33(
+@_op_wait_and_bind_bvt.register_fake
+def _fake_wait_and_bind_bvt(
     dir_meta,
     state_reads,
     active_count,
@@ -1412,7 +1412,7 @@ def _fake_wait_and_bind_bvt33(
 
 
 @torch.library.custom_op(
-    "flare::tiered_moe_bvt33_tiled_plan",
+    "flare::tiered_moe_bvt_tiled_plan",
     mutates_args=(
         "dir_meta",
         "out_pass0_ids",
@@ -1424,7 +1424,7 @@ def _fake_wait_and_bind_bvt33(
         "w2_offsets_1",
     ),
 )
-def _op_bvt33_tiled_plan(
+def _op_bvt_tiled_plan(
     dir_meta: torch.Tensor,
     state_reads: list[torch.Tensor],
     route_ids: torch.Tensor,
@@ -1456,7 +1456,7 @@ def _op_bvt33_tiled_plan(
     atoms_per_expert: int = 0,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_bvt33_tiled_plan(
+    _kernel_mod(cache_dir).tiered_moe_bvt_tiled_plan(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
         state_reads[4], state_reads[5], state_reads[6], state_reads[7],
@@ -1478,8 +1478,8 @@ def _op_bvt33_tiled_plan(
     )
 
 
-@_op_bvt33_tiled_plan.register_fake
-def _fake_bvt33_tiled_plan(
+@_op_bvt_tiled_plan.register_fake
+def _fake_bvt_tiled_plan(
     dir_meta, state_reads, route_ids, route_weights, num_valid_tokens,
     out_pass0_ids, out_pass0_weights,
     cold_experts, cold_count, wave_slots, wave_comp, wave_cookies, wave_rslots,
@@ -1492,7 +1492,7 @@ def _fake_bvt33_tiled_plan(
 
 
 @torch.library.custom_op(
-    "flare::tiered_moe_bvt33_tiled_wave_prepare",
+    "flare::tiered_moe_bvt_tiled_wave_prepare",
     mutates_args=(
         "dir_meta",
         "out_wave_ids",
@@ -1505,7 +1505,7 @@ def _fake_bvt33_tiled_plan(
         "w2_offsets_1",
     ),
 )
-def _op_bvt33_tiled_wave_prepare(
+def _op_bvt_tiled_wave_prepare(
     dir_meta: torch.Tensor,
     state_reads: list[torch.Tensor],
     order_dep: torch.Tensor,
@@ -1543,7 +1543,7 @@ def _op_bvt33_tiled_wave_prepare(
 ) -> None:
     del order_dep
     v_ncmds, r_ncmds, inf_ncmds, _rinf_ncmds, _r_fmt, _v_unpk, comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_bvt33_tiled_wave_prepare(
+    _kernel_mod(cache_dir).tiered_moe_bvt_tiled_wave_prepare(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
         state_reads[4], state_reads[5],
@@ -1564,8 +1564,8 @@ def _op_bvt33_tiled_wave_prepare(
     )
 
 
-@_op_bvt33_tiled_wave_prepare.register_fake
-def _fake_bvt33_tiled_wave_prepare(
+@_op_bvt_tiled_wave_prepare.register_fake
+def _fake_bvt_tiled_wave_prepare(
     dir_meta, state_reads, order_dep, route_ids, route_weights, num_valid_tokens,
     out_wave_ids, out_wave_weights, active_flag, active_count, active_reads,
     cold_experts, cold_count, wave_slots, wave_comp, wave_cookies, wave_rslots,
@@ -1578,10 +1578,10 @@ def _fake_bvt33_tiled_wave_prepare(
 
 
 @torch.library.custom_op(
-    "flare::bvt33_external_moe_run",
+    "flare::bvt_external_moe_run",
     mutates_args=("output", "scratch"),
 )
-def _op_bvt33_external_moe_run(
+def _op_bvt_external_moe_run(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -1593,7 +1593,7 @@ def _op_bvt33_external_moe_run(
     skip_negative_offsets: bool,
 ) -> None:
     del order_deps
-    rt = _BVT33_RUNTIMES[int(handle)]
+    rt = _BVT_RUNTIMES[int(handle)]
     if scratch.numel() > 0:
         eff_scratch = scratch
     else:
@@ -1610,8 +1610,8 @@ def _op_bvt33_external_moe_run(
     )
 
 
-@_op_bvt33_external_moe_run.register_fake
-def _fake_bvt33_external_moe_run(
+@_op_bvt_external_moe_run.register_fake
+def _fake_bvt_external_moe_run(
     x,
     topk_weights,
     topk_ids,
