@@ -250,7 +250,7 @@ class DeepSeek41Parameters(RecipeParameters):
         value_type=str,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        help="path to a safetensors steering sidecar (rank-1 or schema-v2 subspace) steering attention and shared-expert (SM120/SM121) or combined FFN (SM103) outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     engram_presharded: str | None = param(
@@ -777,8 +777,6 @@ class DeepSeek41Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.engram_presharded is not None:
             engram_manifest = Path(self.engram_presharded).expanduser()
             if not engram_manifest.is_file():
@@ -1357,19 +1355,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
         from .config import TEXT_GEOMETRY
 
-        bvt_expected_ranks = (
-            (0,)
-            if (
-                ranks is not None
-                and len(set(ranks.hosts)) > 1
-                and not plan.parameters.tiered_moe_offload.enabled
-            )
-            else None
-        )
         bvt_src = detect_bvt_checkpoint(
             snapshot,
             expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
-            expected_ranks=bvt_expected_ranks,
             world_size=plan.world_size,
             allow_multi_atom=bool(plan.parameters.tiered_moe_offload.enabled),
         )
