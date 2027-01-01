@@ -622,10 +622,23 @@ def _install_fake_b12x_loader_modules(
     def _fake_transient_scope():
         yield
 
+    b12x_bvt_pkg = types.ModuleType("b12x.moe._shared.p8.bvt")
+    b12x_bvt_lut_mod = types.ModuleType("b12x.moe._shared.p8.bvt.lut")
+    b12x_bvt_lut_mod.PAIR8K_DUAL2_RATE_IDS = dual2_rate_ids  # type: ignore[attr-defined]
+    b12x_bvt_rt_mod = types.ModuleType("b12x.moe._shared.p8.bvt.runtime")
+    b12x_bvt_rt_mod.BvtNativeTPMoE = runtime_cls  # type: ignore[attr-defined]
+    b12x_bvt_rt_mod.Bvt33Pair8kNativeTPMoE = runtime_cls  # type: ignore[attr-defined]
+    b12x_bvt_pkg.lut = b12x_bvt_lut_mod  # type: ignore[attr-defined]
+    b12x_bvt_pkg.runtime = b12x_bvt_rt_mod  # type: ignore[attr-defined]
+
+    b12x_bvt33_pkg = types.ModuleType("b12x.moe._shared.p8.bvt33")
     b12x_lut_mod = types.ModuleType("b12x.moe._shared.p8.bvt33.lut")
     b12x_lut_mod.PAIR8K_DUAL2_RATE_IDS = dual2_rate_ids  # type: ignore[attr-defined]
     b12x_rt_mod = types.ModuleType("b12x.moe._shared.p8.bvt33.runtime")
     b12x_rt_mod.Bvt33Pair8kNativeTPMoE = runtime_cls  # type: ignore[attr-defined]
+    b12x_bvt33_pkg.lut = b12x_lut_mod  # type: ignore[attr-defined]
+    b12x_bvt33_pkg.runtime = b12x_rt_mod  # type: ignore[attr-defined]
+
     b12x_prep_mod = types.ModuleType("b12x.moe.fused_moe.trellismx_p8")
     b12x_prep_mod.prepare_trellismx_bvt32_experts = _fake_prepare  # type: ignore[attr-defined]
     packer_mod = types.ModuleType("hyperflare_recipes.components.tiered_moe.packer")
@@ -636,7 +649,10 @@ def _install_fake_b12x_loader_modules(
         ("b12x.moe", types.ModuleType("b12x.moe")),
         ("b12x.moe._shared", types.ModuleType("b12x.moe._shared")),
         ("b12x.moe._shared.p8", types.ModuleType("b12x.moe._shared.p8")),
-        ("b12x.moe._shared.p8.bvt33", types.ModuleType("b12x.moe._shared.p8.bvt33")),
+        ("b12x.moe._shared.p8.bvt", b12x_bvt_pkg),
+        ("b12x.moe._shared.p8.bvt.lut", b12x_bvt_lut_mod),
+        ("b12x.moe._shared.p8.bvt.runtime", b12x_bvt_rt_mod),
+        ("b12x.moe._shared.p8.bvt33", b12x_bvt33_pkg),
         ("b12x.moe._shared.p8.bvt33.lut", b12x_lut_mod),
         ("b12x.moe._shared.p8.bvt33.runtime", b12x_rt_mod),
         ("b12x.moe.fused_moe", types.ModuleType("b12x.moe.fused_moe")),
@@ -1363,3 +1379,56 @@ def test_byte_ledger_with_separate_w2_lut_and_online_split(tmp_path: Path) -> No
     for ws in (1, 2, 3, 6):
         expected = 2 * ((sharded_per_layer + ws - 1) // ws + replicated_per_layer)
         assert estimate_bvt_rank_bytes(src, rank=ws - 1, world_size=ws) == expected
+
+
+def test_bvt_import_prefers_canonical_bvt_and_falls_back_to_bvt33(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bvt_moe resolves canonical b12x.moe._shared.p8.bvt first and falls back to bvt33."""
+    from hyperflare_recipes.components import bvt_moe
+
+    class _CanonRuntime:
+        pass
+
+    class _LegacyRuntime:
+        pass
+
+    bvt_lut_mod = types.ModuleType("b12x.moe._shared.p8.bvt.lut")
+    bvt_lut_mod.PAIR8K_DUAL2_RATE_IDS = frozenset({8, 9, 10, 12})  # type: ignore[attr-defined]
+    bvt_rt_mod = types.ModuleType("b12x.moe._shared.p8.bvt.runtime")
+    bvt_rt_mod.BvtNativeTPMoE = _CanonRuntime  # type: ignore[attr-defined]
+
+    bvt33_lut_mod = types.ModuleType("b12x.moe._shared.p8.bvt33.lut")
+    bvt33_lut_mod.PAIR8K_DUAL2_RATE_IDS = frozenset({8, 12})  # type: ignore[attr-defined]
+    bvt33_rt_mod = types.ModuleType("b12x.moe._shared.p8.bvt33.runtime")
+    bvt33_rt_mod.Bvt33Pair8kNativeTPMoE = _LegacyRuntime  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("b12x", types.ModuleType("b12x")),
+        ("b12x.moe", types.ModuleType("b12x.moe")),
+        ("b12x.moe._shared", types.ModuleType("b12x.moe._shared")),
+        ("b12x.moe._shared.p8", types.ModuleType("b12x.moe._shared.p8")),
+        ("b12x.moe._shared.p8.bvt", types.ModuleType("b12x.moe._shared.p8.bvt")),
+        ("b12x.moe._shared.p8.bvt.lut", bvt_lut_mod),
+        ("b12x.moe._shared.p8.bvt.runtime", bvt_rt_mod),
+        ("b12x.moe._shared.p8.bvt33", types.ModuleType("b12x.moe._shared.p8.bvt33")),
+        ("b12x.moe._shared.p8.bvt33.lut", bvt33_lut_mod),
+        ("b12x.moe._shared.p8.bvt33.runtime", bvt33_rt_mod),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+    sys.modules["b12x.moe._shared.p8.bvt"].lut = bvt_lut_mod  # type: ignore[attr-defined]
+    sys.modules["b12x.moe._shared.p8.bvt33"].lut = bvt33_lut_mod  # type: ignore[attr-defined]
+
+    assert bvt_moe._import_bvt_runtime_cls() is _CanonRuntime
+    assert bvt_moe._import_bvt_lut_module() is bvt_lut_mod
+
+    # Remove canonical bvt modules -> clean fallback to legacy bvt33 modules.
+    for mod_name in (
+        "b12x.moe._shared.p8.bvt",
+        "b12x.moe._shared.p8.bvt.lut",
+        "b12x.moe._shared.p8.bvt.runtime",
+    ):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    assert bvt_moe._import_bvt_runtime_cls() is _LegacyRuntime
+    assert bvt_moe._import_bvt_lut_module() is bvt33_lut_mod

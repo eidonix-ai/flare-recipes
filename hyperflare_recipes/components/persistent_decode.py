@@ -117,14 +117,29 @@ _BVT33_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
 
 
 def _b12x_bvt33_decode_exports():
-    """Return optional single-launch BVT33 megakernel exports from ``b12x.decode``, or None."""
-    compile_fn = getattr(_b12x_decode, "compile_bvt33_decode_layer", None)
-    init_fn = getattr(_b12x_decode, "init_bvt33_decode_scratch", None)
+    """Return optional single-launch BVT megakernel exports from ``b12x.decode``, or None.
+
+    Prefers canonical ``bvt`` symbol names and falls back to ``bvt33`` aliases when
+    running against an earlier ``b12x.decode`` package.
+    """
+    compile_fn = getattr(_b12x_decode, "compile_bvt_decode_layer", None) or getattr(
+        _b12x_decode, "compile_bvt33_decode_layer", None
+    )
+    init_fn = getattr(_b12x_decode, "init_bvt_decode_scratch", None) or getattr(
+        _b12x_decode, "init_bvt33_decode_scratch", None
+    )
     if not callable(compile_fn) or not callable(init_fn):
         return None
-    kernel_cls = getattr(_b12x_decode, "Bvt33DecodeLayerKernel", None)
-    layout_fn = getattr(_b12x_decode, "compute_bvt33_decode_scratch_layout", None)
+    kernel_cls = getattr(_b12x_decode, "BvtDecodeLayerKernel", None) or getattr(
+        _b12x_decode, "Bvt33DecodeLayerKernel", None
+    )
+    layout_fn = getattr(
+        _b12x_decode, "compute_bvt_decode_scratch_layout", None
+    ) or getattr(_b12x_decode, "compute_bvt33_decode_scratch_layout", None)
     return (kernel_cls, compile_fn, init_fn, layout_fn)
+
+
+_b12x_bvt_decode_exports = _b12x_bvt33_decode_exports
 
 
 def _extract_bvt33_rate_ids(tensor: torch.Tensor) -> frozenset[int] | None:
@@ -2871,7 +2886,7 @@ class PreparedPersistentDecodeLayer:
                 factory_target = (
                     f"{mod_name}:{qual_name}"
                     if mod_name and qual_name and "<locals>" not in qual_name
-                    else "b12x.decode:compile_bvt33_decode_layer"
+                    else "b12x.decode:compile_bvt_decode_layer"
                 )
                 bvt_kw = self._bvt33_kwargs(
                     cfg, device_slot_selection=True, slot_bias=0

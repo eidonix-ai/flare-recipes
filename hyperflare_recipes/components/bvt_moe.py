@@ -1150,11 +1150,35 @@ def _drop_page_cache(path: Path) -> None:
         pass
 
 
+def _import_bvt_lut_module():
+    """Import canonical ``b12x.moe._shared.p8.bvt.lut``, falling back to ``bvt33.lut``."""
+    try:
+        from b12x.moe._shared.p8.bvt import lut as _bvt_lut
+
+        return _bvt_lut
+    except ImportError:
+        from b12x.moe._shared.p8.bvt33 import lut as _bvt_lut
+
+        return _bvt_lut
+
+
+def _import_bvt_runtime_cls():
+    """Import canonical ``BvtNativeTPMoE`` from ``bvt.runtime``, falling back to ``bvt33.runtime``."""
+    try:
+        from b12x.moe._shared.p8.bvt.runtime import BvtNativeTPMoE
+
+        return BvtNativeTPMoE
+    except ImportError:
+        from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
+
+        return Bvt33Pair8kNativeTPMoE
+
+
 def _runtime_supported_dual2_rates() -> frozenset[int] | None:
     try:
-        from b12x.moe._shared.p8.bvt33 import lut as _bvt33_lut
+        _bvt_lut = _import_bvt_lut_module()
 
-        dual2_ids = getattr(_bvt33_lut, "PAIR8K_DUAL2_RATE_IDS", None)
+        dual2_ids = getattr(_bvt_lut, "PAIR8K_DUAL2_RATE_IDS", None)
         if dual2_ids is not None:
             return frozenset(int(r) for r in dual2_ids)
     except Exception:
@@ -1251,7 +1275,7 @@ def load_bvt_pair8k_layer(
     ``(layer, tp_rank // S)`` on CPU, slices sub-rank ``tp_rank % S`` bit-exactly, and copies
     only the ``1 / S`` sliced weight banks into ``CoreStorage`` persistent arenas.
     """
-    from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
+    bvt_runtime_cls = _import_bvt_runtime_cls()
     from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
     from hyperflare_recipes.components.tiered_moe.packer import layer_transient_scope
 
@@ -1553,7 +1577,7 @@ def load_bvt_pair8k_layer(
                     del t_cpu
 
     runtime_extra_kwargs = _build_runtime_extra_kwargs(
-        Bvt33Pair8kNativeTPMoE,
+        bvt_runtime_cls,
         raw_meta=raw_meta,
         eff_w1_mode=eff_w1_mode,
         eff_w2_mode=eff_w2_mode,
@@ -1597,7 +1621,7 @@ def load_bvt_pair8k_layer(
     clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
 
     with layer_transient_scope():
-        runtime = Bvt33Pair8kNativeTPMoE(
+        runtime = bvt_runtime_cls(
             staged_tensors,
             meta_str,
             layer=int(layer),

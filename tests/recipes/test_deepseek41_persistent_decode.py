@@ -2422,3 +2422,50 @@ def test_bvt33_dual_plane_mixed_modes_w2_lut_routing_and_safe_fallback(monkeypat
         )
         assert res_bad is not None
         assert res_bad[0].backend == "trellismx_p8"
+
+
+def test_bvt_decode_exports_prefers_canonical_bvt_and_falls_back_to_bvt33(monkeypatch):
+    """Verify persistent_decode prefers canonical bvt decode exports and falls back to bvt33."""
+    import hyperflare_recipes.components.persistent_decode as pd_mod
+
+    canon_kernel = type("CanonKernel", (), {})
+    canon_compile = lambda *_a, **_kw: None
+    canon_init = lambda *_a, **_kw: None
+    canon_layout = lambda *_a, **_kw: None
+
+    legacy_kernel = type("LegacyKernel", (), {})
+    legacy_compile = lambda *_a, **_kw: None
+    legacy_init = lambda *_a, **_kw: None
+    legacy_layout = lambda *_a, **_kw: None
+
+    both_mod = SimpleNamespace(
+        BvtDecodeLayerKernel=canon_kernel,
+        compile_bvt_decode_layer=canon_compile,
+        init_bvt_decode_scratch=canon_init,
+        compute_bvt_decode_scratch_layout=canon_layout,
+        Bvt33DecodeLayerKernel=legacy_kernel,
+        compile_bvt33_decode_layer=legacy_compile,
+        init_bvt33_decode_scratch=legacy_init,
+        compute_bvt33_decode_scratch_layout=legacy_layout,
+    )
+    monkeypatch.setattr(pd_mod, "_b12x_decode", both_mod)
+    assert pd_mod._b12x_bvt_decode_exports() == (
+        canon_kernel,
+        canon_compile,
+        canon_init,
+        canon_layout,
+    )
+
+    legacy_only_mod = SimpleNamespace(
+        Bvt33DecodeLayerKernel=legacy_kernel,
+        compile_bvt33_decode_layer=legacy_compile,
+        init_bvt33_decode_scratch=legacy_init,
+        compute_bvt33_decode_scratch_layout=legacy_layout,
+    )
+    monkeypatch.setattr(pd_mod, "_b12x_decode", legacy_only_mod)
+    assert pd_mod._b12x_bvt_decode_exports() == (
+        legacy_kernel,
+        legacy_compile,
+        legacy_init,
+        legacy_layout,
+    )
