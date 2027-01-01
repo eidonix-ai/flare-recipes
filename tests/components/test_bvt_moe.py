@@ -1514,3 +1514,88 @@ def test_bvt_remote_source_detection_estimate_and_layer_load(
             )
     finally:
         cs._OWNER.reset(tok)
+
+
+def test_estimate_bvt_rank_bytes_dedups_shared_file_and_geometry_cross_check(
+    tmp_path: Path,
+) -> None:
+    """Fallback rank byte estimation deduplicates shared shard files; loader validates manifest geometry."""
+    import torch
+
+    import hyperflare_recipes.components.bvt_moe as bvt_moe_mod
+
+    root = tmp_path / "shared_file_ckpt"
+    root.mkdir()
+    shared_name = "all_layers_r0.safetensors"
+    payload = b"x" * 4096
+    (root / shared_name).write_bytes(payload)
+    km = {k: f"t.{k}" for k in bvt_moe_mod._REQUIRED_SHARD_TENSORS}
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "bvt",
+                    "codec_contract": "bvt_pair_e4m3_v1",
+                    "tp_degree": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "bvt_manifest.json").write_text(
+        json.dumps(
+            {
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "tp_degree": 1,
+                "shards": [
+                    {
+                        "layer": 0,
+                        "rank": 0,
+                        "file": shared_name,
+                        "key_mapping": km,
+                        "meta": {"num_experts": 16, "hidden_in": 64},
+                    },
+                    {
+                        "layer": 1,
+                        "rank": 0,
+                        "file": shared_name,
+                        "key_mapping": km,
+                        "meta": {"num_experts": 16, "hidden_in": 64},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    src = detect_bvt_checkpoint(root, expected_layers=(0, 1), world_size=1)
+    assert src is not None
+    # Two layers referencing the same safetensors file without byte_ledger must count its size once.
+    assert estimate_bvt_rank_bytes(src, rank=0) == len(payload)
+
+    # Mismatched num_experts or hidden_in fails closed before opening shard tensors.
+    with pytest.raises(ValueError, match="declares num_experts=16, expected 8"):
+        bvt_moe_mod.load_bvt_pair8k_layer(
+            src,
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            num_experts=8,
+            top_k=1,
+            hidden_size=64,
+            local_intermediate_size=32,
+            global_intermediate_size=32,
+        )
+    with pytest.raises(ValueError, match="declares hidden_in=64, expected 128"):
+        bvt_moe_mod.load_bvt_pair8k_layer(
+            src,
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            num_experts=16,
+            top_k=1,
+            hidden_size=128,
+            local_intermediate_size=32,
+            global_intermediate_size=32,
+        )

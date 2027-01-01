@@ -370,6 +370,8 @@ def estimate_bvt_rank_bytes(
     """Return exact total resident byte size of all BVT routed expert tensors on one TP rank."""
     rk = int(rank)
     total = 0
+    seen_files: set[str] = set()
+    remote = source_for(source.root_dir)
     for li in source.layers:
         entry = source.require_shard(li, rk, verify_file=verify_files)
         meta = source.resolve_shard_meta(entry)
@@ -384,8 +386,10 @@ def estimate_bvt_rank_bytes(
                 lut_bytes = lut_entries * 2 * num_luts
             total += int(ledger["total_resident_bytes"]) + lut_bytes
         else:
+            if entry.file in seen_files:
+                continue
+            seen_files.add(entry.file)
             shard_path = source.root_dir / entry.file
-            remote = source_for(source.root_dir)
             if remote is not None:
                 rel = remote.name(shard_path)
                 if verify_files or rel in remote.files:
@@ -566,6 +570,19 @@ def load_bvt_pair8k_layer(
     source.require_tp_degree(world_size)
     entry = source.require_shard(layer, tp_rank)
     shard_path = source.root_dir / entry.file
+    raw_meta = source.resolve_shard_meta(entry)
+    declared_experts = raw_meta.get("num_experts")
+    if declared_experts is not None and int(declared_experts) != int(num_experts):
+        raise ValueError(
+            f"BVT shard {shard_path} declares num_experts={declared_experts}, "
+            f"expected {int(num_experts)} from model config"
+        )
+    declared_hidden = raw_meta.get("hidden_in")
+    if declared_hidden is not None and int(declared_hidden) != int(hidden_size):
+        raise ValueError(
+            f"BVT shard {shard_path} declares hidden_in={declared_hidden}, "
+            f"expected {int(hidden_size)} from model config"
+        )
 
     from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
     from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
@@ -608,7 +625,6 @@ def load_bvt_pair8k_layer(
         else:
             staged_tensors[raw_k] = t_cpu
 
-    raw_meta = source.resolve_shard_meta(entry)
     w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
     activation = str(raw_meta.get("activation", "silu")).strip().lower()
     gated = bool(raw_meta.get("gated", activation != "clamped_relu2"))
