@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -829,13 +830,87 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
     assert isinstance(partition_of(lay.lut_u16), Replicated)
 
 
+def test_bvt33_host_pool_aligns_up_to_2mib_hugepage(tmp_path: Path) -> None:
+    """Auto max_host_pool_bytes rounds up to 2 MiB so hugepage floor-alignment keeps 100% RAM backing."""
+    from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout
+    from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
+
+    align_2m = 2 << 20
+    # Exact DS-4.1 BVT33 total_model_bytes (160.2967 GiB): 1.83 MiB past a 2 MiB boundary.
+    unaligned_total = 172_117_278_720
+    assert unaligned_total % align_2m != 0
+
+    bvt_layout = Bvt33SlabLayout(
+        rate_classes=DS41_BVT33_RATE_CLASSES,
+        rate_w1_bytes=(2_949_120,) * 7,
+        rate_w2_bytes=(1_474_560,) * 7,
+        rate_atom_bytes=(4_423_680,) * 7,
+        rate_bytes=(8_847_360,) * 7,
+        max_slab_bytes=8_847_360,
+        total_model_bytes=unaligned_total,
+        atoms_per_expert=2,
+        first_atom=0,
+        lcm_shards=2,
+        atom_intermediate_size=1152,
+    )
+    fake_rt = TieredMoeRuntime.__new__(TieredMoeRuntime)
+    fake_rt.config = TieredMoeConfig(
+        num_layers=40,
+        num_experts=384,
+        top_k=6,
+        hidden_size=5120,
+        intermediate_size=2304,
+        extents_dir=tmp_path,
+        max_host_pool_bytes=0,
+    )
+    fake_rt.is_varrate = True
+    fake_rt.layout = bvt_layout
+    fake_rt.seg_names = ()
+    fake_rt.seg_paths = (tmp_path / "extents-seg-000.bin",)
+    fake_rt.dir_path = tmp_path
+    fake_rt.control_bytes = 65536
+
+    ch = fake_rt.async_transfer_channel()
+    assert ch.max_host_pool_bytes % align_2m == 0
+    assert ch.max_host_pool_bytes >= unaligned_total
+    assert ch.max_host_pool_bytes - unaligned_total < align_2m
+    # Flooring the channel budget back down to 2 MiB (as host-pool pinning does) must stay >= total_model_bytes.
+    assert (ch.max_host_pool_bytes // align_2m) * align_2m >= unaligned_total
+
+    # Fixed-slab layout gets the same 2 MiB ceiling guarantee.
+    fixed_rt = TieredMoeRuntime.__new__(TieredMoeRuntime)
+    fixed_rt.config = TieredMoeConfig(
+        num_layers=3,
+        num_experts=7,
+        top_k=2,
+        hidden_size=512,
+        intermediate_size=256,
+        extents_dir=tmp_path,
+        max_host_pool_bytes=0,
+    )
+    fixed_rt.is_varrate = False
+    fixed_layout = ExpertSlabLayout.__new__(ExpertSlabLayout)
+    object.__setattr__(fixed_layout, "slab_bytes", 4096 * 37)
+    fixed_rt.layout = fixed_layout
+    fixed_rt.seg_names = ()
+    fixed_rt.seg_paths = (tmp_path / "extents-seg-000.bin",)
+    fixed_rt.dir_path = tmp_path
+    fixed_rt.control_bytes = 65536
+    ch_fixed = fixed_rt.async_transfer_channel()
+    raw_fixed = 3 * 7 * (4096 * 37)
+    assert ch_fixed.max_host_pool_bytes % align_2m == 0
+    assert ch_fixed.max_host_pool_bytes >= raw_fixed
+    assert ch_fixed.max_host_pool_bytes - raw_fixed < align_2m
+
+
 @pytest.mark.skipif(
-    not Path("/data/bvt41_rooftop_qmax/release_ckpt/bvt_manifest.json").is_file(),
-    reason="release_ckpt not present on this host",
+    not os.environ.get("BVT33_RELEASE_CKPT_DIR")
+    or not (Path(os.environ["BVT33_RELEASE_CKPT_DIR"]) / "bvt_manifest.json").is_file(),
+    reason="BVT33_RELEASE_CKPT_DIR not set to a BVT33 checkpoint",
 )
 def test_release_ckpt_scan_bvt_rate_classes() -> None:
-    """Pure-CPU smoke test verifying all 40 layers of release_ckpt share identical 7 rate classes."""
-    ckpt = Path("/data/bvt41_rooftop_qmax/release_ckpt")
+    """Optional pure-CPU smoke test verifying all 40 layers of a BVT33 checkpoint share 7 rate classes."""
+    ckpt = Path(os.environ["BVT33_RELEASE_CKPT_DIR"])
     src = detect_bvt_checkpoint(ckpt, world_size=1, allow_multi_atom=True)
     assert src is not None
     assert src.tp_degree == 2
