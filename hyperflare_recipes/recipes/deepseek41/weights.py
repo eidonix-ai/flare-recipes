@@ -554,6 +554,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self._bvt_source = detect_bvt_checkpoint(
             manifest.snapshot,
             expected_layers=range(self.config.layers),
+            expected_ranks=(None if tiered_packer is not None else (int(shard.rank),)),
             world_size=shard.world_size,
             allow_multi_atom=bool(tiered_packer is not None),
         )

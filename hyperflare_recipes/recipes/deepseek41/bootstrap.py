@@ -1002,7 +1002,11 @@ class PreparationConfig(BasePreparationConfig):
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 BVT checkpoints do not support TrellisMX sidecars")
         has_trellismx_sidecar = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
-        has_trellismx = has_trellismx_sidecar or self.bvt_tp_degree is not None
+        has_trellismx = (
+            has_trellismx_sidecar
+            or self.bvt_tp_degree is not None
+            or self.bvt_manifest_sha256 is not None
+        )
         worlds = (
             (1,) if self.sm103 is not None
             else (
@@ -3132,10 +3136,10 @@ def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
 
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
-                               offload_params, is_exl3, tmx_source, vision):
+                               offload_params, is_exl3, tmx_source, vision, is_bvt=False):
     """Defer disposable scratch only for standalone, memory-constrained resident TP3."""
     if (world_size != 3 or total_memory > (100 << 30) or spans_hosts
-            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None):
+            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None or is_bvt):
         return (), None
     decoder_scratch_pools = (core_storage.scratch_pool(), core_storage.scratch_pool())
     vision_scratch_pool = core_storage.scratch_pool() if vision else None
@@ -3476,8 +3480,8 @@ def _prepare_rank_impl(
     is_exl3 = config.is_exl3
     bvt_manifest_sha256 = config.bvt_manifest_sha256
     bvt_source = None
+    is_bvt = config.bvt_tp_degree is not None or bvt_manifest_sha256 is not None
     tmx_source = None
-    bvt_source = None
     dfly_identity = None
     offload_params = config.tiered_moe_offload
 
@@ -3584,6 +3588,9 @@ def _prepare_rank_impl(
             bvt_source = detect_bvt_checkpoint(
                 manifest.snapshot,
                 expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
+                expected_ranks=(
+                    None if config.tiered_moe_offload.enabled else (int(shard.rank),)
+                ),
                 world_size=shard.world_size,
                 allow_multi_atom=bool(config.tiered_moe_offload.enabled),
             )
@@ -3594,7 +3601,7 @@ def _prepare_rank_impl(
                     raise ValueError(
                         "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
                     )
-        is_bvt = bvt_source is not None or config.bvt_tp_degree is not None or bvt_manifest_sha256 is not None
+        is_bvt = bvt_source is not None or is_bvt
         tmx_source = (
             None
             if (is_exl3 or is_bvt)
@@ -4145,7 +4152,7 @@ def _prepare_rank_impl(
             offload_enabled=tiered.enabled,
             share_expert_slabs=tiered.shares_resident_slabs,
             lcm_shards=lcm_shards,
-            trellismx=(tmx_source is not None or bvt_source is not None or config.bvt_tp_degree is not None),
+            trellismx=(tmx_source is not None or is_bvt),
         )
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
@@ -4281,7 +4288,8 @@ def _prepare_rank_impl(
         decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
             core_storage, world_size=shard.world_size, total_memory=total_memory,
             spans_hosts=coordinator is not None and coordinator.spans_hosts,
-            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source, vision=has_vision,
+            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source,
+            vision=has_vision, is_bvt=is_bvt,
         )
         decoder_storage = Scratch.allocate(
             config.decode_tokens, verification_samples, shard.world_size, device,
@@ -4715,8 +4723,7 @@ def _prepare_rank_impl(
             torch.cuda.empty_cache()
 
         is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
-            (bvt_source is not None or config.bvt_tp_degree is not None)
-            and not config.tiered_moe_offload.enabled
+            is_bvt and not config.tiered_moe_offload.enabled
         )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,

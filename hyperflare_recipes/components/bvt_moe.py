@@ -58,6 +58,17 @@ _REQUIRED_SHARD_TENSORS = (
     "w2_expert_rates",
     "w2_row_scales",
 )
+_PERSISTENT_SHARD_DTYPES: dict[str, torch.dtype] = {
+    "w1_codes": torch.uint8,
+    "w1_expert_offsets": torch.int64,
+    "w1_expert_rates": torch.uint8,
+    "w1_row_scales": torch.float16,
+    "w2_codes": torch.uint8,
+    "w2_expert_offsets": torch.int64,
+    "w2_expert_rates": torch.uint8,
+    "w2_row_scales": torch.float16,
+}
+_CASTABLE_SCALE_BANKS = frozenset({"w1_row_scales", "w2_row_scales"})
 _ALLOWED_LUT_TENSOR_KEYS = frozenset(
     {
         "codebook_lut_u16",
@@ -549,6 +560,7 @@ def detect_bvt_checkpoint(
     checkpoint_dir: Path | str,
     *,
     expected_layers: Iterable[int] | None = None,
+    expected_ranks: Iterable[int] | None = None,
     world_size: int | None = None,
     verify_files: bool = True,
     allow_multi_atom: bool = False,
@@ -730,9 +742,41 @@ def detect_bvt_checkpoint(
         if expected_layers is not None
         else layers
     )
+    if expected_ranks is not None:
+        check_ranks = tuple(int(rk) for rk in expected_ranks)
+        split_factor = (
+            source.split_factor_for(world_size)
+            if (
+                world_size is not None
+                and not (allow_multi_atom and int(world_size) < int(source.tp_degree))
+            )
+            else 1
+        )
+        if split_factor > 1:
+            assert world_size is not None
+            ws = int(world_size)
+            invalid_ranks = [rk for rk in check_ranks if not (0 <= rk < ws)]
+            if invalid_ranks:
+                raise ValueError(
+                    f"Requested expected_ranks={check_ranks} contains ranks {invalid_ranks} "
+                    f"outside world_size={ws} (manifest ranks {ranks}) in {manifest_path}"
+                )
+            check_ranks_set = {rk // split_factor for rk in check_ranks}
+        else:
+            invalid_ranks = [rk for rk in check_ranks if rk not in ranks_set]
+            if invalid_ranks:
+                raise ValueError(
+                    f"Requested expected_ranks={check_ranks} contains ranks {invalid_ranks} "
+                    f"outside manifest ranks {ranks} in {manifest_path}"
+                )
+            check_ranks_set = set(check_ranks)
+    else:
+        check_ranks_set = set(ranks)
     for li in check_layers:
         for rk in ranks:
-            source.require_shard(li, rk, verify_file=verify_files)
+            source.require_shard(
+                li, rk, verify_file=(verify_files and rk in check_ranks_set)
+            )
     return source
 
 
@@ -939,6 +983,7 @@ def _persist_bvt_prepared_fields(
 ) -> object:
     """Persist any remaining CUDA tensors on ``prepared`` by identity/storage without scale aliasing."""
     persisted: dict[int, torch.Tensor] = {}
+    kept_originals: list[torch.Tensor] = []
 
     def _persist_tensor(t: torch.Tensor) -> torch.Tensor:
         tid = id(t)
@@ -953,6 +998,7 @@ def _persist_bvt_prepared_fields(
         cached = persisted.get(tid)
         if cached is not None:
             return cached
+        kept_originals.append(t)
         pt = persistent_copy(t)
         record_numeric_tensor(pt)
         persisted[tid] = pt
@@ -968,13 +1014,17 @@ def _persist_bvt_prepared_fields(
             for f in dataclasses.fields(val):
                 field_val = getattr(val, f.name)
                 if isinstance(field_val, torch.Tensor) and field_val.is_cuda:
-                    val_updates[f.name] = _persist_tensor(field_val)
+                    new_val = _persist_tensor(field_val)
+                    if new_val is not field_val:
+                        val_updates[f.name] = new_val
                 elif f.name == "boundary" and dataclasses.is_dataclass(field_val):
                     b_updates = {}
                     for bf in dataclasses.fields(field_val):
                         b_val = getattr(field_val, bf.name)
                         if isinstance(b_val, torch.Tensor) and b_val.is_cuda:
-                            b_updates[bf.name] = _persist_tensor(b_val)
+                            new_b = _persist_tensor(b_val)
+                            if new_b is not b_val:
+                                b_updates[bf.name] = new_b
                     if b_updates:
                         val_updates[f.name] = dataclasses.replace(field_val, **b_updates)
             if val_updates:
@@ -989,11 +1039,9 @@ def _persist_bvt_prepared_fields(
                 continue
             field_val = getattr(impl, f.name)
             if isinstance(field_val, torch.Tensor) and field_val.is_cuda:
-                if f.name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
-                    if id(field_val) in persisted:
-                        impl_updates[f.name] = persisted[id(field_val)]
-                    continue
-                impl_updates[f.name] = _persist_tensor(field_val)
+                new_val = _persist_tensor(field_val)
+                if new_val is not field_val:
+                    impl_updates[f.name] = new_val
     if rep_updated is not rep:
         impl_updates["representation"] = rep_updated
     if impl_updates:
@@ -1509,19 +1557,9 @@ def load_bvt_pair8k_layer(
 
     # Stage heavy BVT weight banks directly from host into CoreStorage persistent arenas
     # so BvtNativeTPMoE reuses them zero-copy without bloating the outer transient pool.
-    _PERSISTENT_SHARD_DTYPES = {
-        "w1_codes": torch.uint8,
-        "w1_expert_offsets": torch.int64,
-        "w1_expert_rates": torch.uint8,
-        "w1_row_scales": torch.float16,
-        "w2_codes": torch.uint8,
-        "w2_expert_offsets": torch.int64,
-        "w2_expert_rates": torch.uint8,
-        "w2_row_scales": torch.float16,
-    }
-    _CASTABLE_SCALE_BANKS = frozenset({"w1_row_scales", "w2_row_scales"})
     staged_tensors: dict[str, torch.Tensor] = {}
     staged_persistent_ids: set[int] = set()
+    staged_persistent_refs: list[torch.Tensor] = []
     staged_persistent_storage_ptrs: set[int] = set()
     is_cuda = torch.device(device).type == "cuda"
 
@@ -1546,6 +1584,7 @@ def load_bvt_pair8k_layer(
                 record_numeric_tensor(pt)
                 staged_tensors[raw_k] = pt
                 staged_persistent_ids.add(id(pt))
+                staged_persistent_refs.append(pt)
                 if pt.numel() > 0:
                     staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
             else:
@@ -1830,7 +1869,8 @@ def load_bvt_pair8k_layer(
         if raw_meta.get(rate_key) is not None:
             val = raw_meta[rate_key]
             meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
-    clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
+    raw_clamp = raw_meta.get("clamp_scale")
+    clamp_val = float(default_swiglu_limit if raw_clamp is None else raw_clamp)
 
     with layer_transient_scope():
         runtime = BvtNativeTPMoE(
@@ -1851,28 +1891,41 @@ def load_bvt_pair8k_layer(
         runtime.sidecar_manifest_sha256 = source.manifest_sha256
 
         # Persist any runtime tensor not already backed by a pre-staged CoreStorage allocation
-        # (checked by tensor object identity, not attribute name, in case the runtime repacks).
+        # (checked by live object identity and persistent storage pointer, deduplicating aliases).
         persist_attrs = list(runtime.persistent_tensors)
         for extra_lut_attr in ("w2_codebook_lut_u16", "w2_pair8k_lut_u8", "w2_lut_u16"):
             if extra_lut_attr not in persist_attrs and hasattr(runtime, extra_lut_attr):
                 persist_attrs.append(extra_lut_attr)
         persisted_by_id: dict[int, torch.Tensor] = {}
+        kept_transient_refs: list[torch.Tensor] = []
         for attr in persist_attrs:
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
-                if id(old_t) in staged_persistent_ids:
+                old_id = id(old_t)
+                if old_id in staged_persistent_ids:
                     continue
-                pt = persisted_by_id.get(id(old_t))
+                if (
+                    staged_persistent_storage_ptrs
+                    and old_t.numel() > 0
+                    and int(old_t.untyped_storage().data_ptr())
+                    in staged_persistent_storage_ptrs
+                ):
+                    staged_persistent_ids.add(old_id)
+                    staged_persistent_refs.append(old_t)
+                    continue
+                pt = persisted_by_id.get(old_id)
                 if pt is None:
+                    kept_transient_refs.append(old_t)
                     pt = persistent_copy(old_t)
                     record_numeric_tensor(pt)
-                    persisted_by_id[id(old_t)] = pt
+                    persisted_by_id[old_id] = pt
                     staged_persistent_ids.add(id(pt))
+                    staged_persistent_refs.append(pt)
                     if pt.numel() > 0:
-                        staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
+                        staged_persistent_storage_ptrs.add(
+                            int(pt.untyped_storage().data_ptr())
+                        )
                 setattr(runtime, attr, pt)
-                del old_t
-        staged_tensors.clear()
 
         prepared = prepare_trellismx_bvt32_experts(
             runtime,
@@ -1885,6 +1938,10 @@ def load_bvt_pair8k_layer(
             staged_persistent_ids=staged_persistent_ids,
             staged_persistent_storage_ptrs=staged_persistent_storage_ptrs,
         )
+        kept_transient_refs.clear()
+        persisted_by_id.clear()
+        staged_persistent_refs.clear()
+        staged_tensors.clear()
         gc.collect()
 
     release_page_cache((shard_path,))
