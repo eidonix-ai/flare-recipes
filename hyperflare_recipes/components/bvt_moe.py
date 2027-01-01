@@ -11,11 +11,13 @@ environment-variable toggles.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import gc
 import hashlib
 import json
-from collections.abc import Iterable
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from ignition.preparation.checkpoint_source import BLOCK_BYTES, source_for, tensor_dtype
 from ignition.preparation.host_memory import release_page_cache
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -139,7 +142,15 @@ class BvtCheckpointSource:
             )
         if verify_file:
             shard_path = self.root_dir / entry.file
-            if not shard_path.is_file():
+            remote = source_for(self.root_dir)
+            if remote is not None:
+                rel = remote.name(shard_path)
+                if rel not in remote.files or rel not in remote.headers:
+                    raise FileNotFoundError(
+                        f"BVT checkpoint {self.root_dir} is missing safetensors file {shard_path} "
+                        f"for layer={key[0]}, rank={key[1]}"
+                    )
+            elif not shard_path.is_file():
                 raise FileNotFoundError(
                     f"BVT checkpoint {self.root_dir} is missing safetensors file {shard_path} "
                     f"for layer={key[0]}, rank={key[1]}"
@@ -374,7 +385,12 @@ def estimate_bvt_rank_bytes(
             total += int(ledger["total_resident_bytes"]) + lut_bytes
         else:
             shard_path = source.root_dir / entry.file
-            if verify_files or shard_path.is_file():
+            remote = source_for(source.root_dir)
+            if remote is not None:
+                rel = remote.name(shard_path)
+                if verify_files or rel in remote.files:
+                    total += int(remote.files[rel]["bytes"])
+            elif verify_files or shard_path.is_file():
                 total += shard_path.stat().st_size
     return total
 
@@ -455,6 +471,83 @@ def _persist_bvt_prepared_fields(
     return prepared
 
 
+def _iter_shard_tensors(
+    root_dir: Path,
+    shard_path: Path,
+    key_mapping: dict[str, str],
+) -> Iterator[tuple[str, str, torch.Tensor]]:
+    """Yield ``(raw_k, hf_k, cpu_tensor)`` from a local safetensors file or active remote source."""
+    remote = source_for(root_dir)
+    if remote is None:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
+            for raw_k, hf_k in key_mapping.items():
+                yield raw_k, hf_k, fh.get_tensor(hf_k)
+        return
+
+    rel = remote.name(shard_path)
+    hdr_bytes = remote.headers[rel]
+    if len(hdr_bytes) < 8:
+        raise ValueError(f"BVT remote shard {rel!r} has truncated safetensors header")
+    hdr_len = int.from_bytes(hdr_bytes[:8], "little")
+    data_base = 8 + hdr_len
+    if data_base > len(hdr_bytes):
+        raise ValueError(
+            f"BVT remote shard {rel!r} safetensors header length {hdr_len} exceeds admitted header bytes"
+        )
+    header = json.loads(hdr_bytes[8:data_base].decode("utf-8"))
+    file_bytes = int(remote.files[rel]["bytes"])
+    workers = min(max(int(getattr(remote, "streams", 1) or 1), 1), 8)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for raw_k, hf_k in key_mapping.items():
+            if hf_k not in header:
+                raise KeyError(
+                    f"BVT remote shard {rel!r} is missing tensor {hf_k!r} (mapped from {raw_k!r})"
+                )
+            info = header[hf_k]
+            dtype = tensor_dtype(info["dtype"])
+            shape = tuple(int(dim) for dim in info["shape"])
+            start, end = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+            if start < 0 or end < start or data_base + end > file_bytes:
+                raise ValueError(
+                    f"BVT remote shard {rel!r} tensor {hf_k!r} offsets [{start}, {end}) "
+                    f"exceed file extent ({file_bytes} bytes, data_base={data_base})"
+                )
+            nbytes = end - start
+            expected = math.prod(shape) * dtype.itemsize
+            if nbytes != expected:
+                raise ValueError(
+                    f"BVT remote shard {rel!r} tensor {hf_k!r} byte extent {nbytes} "
+                    f"does not match shape {shape} and dtype {dtype} ({expected} bytes)"
+                )
+            if nbytes == 0:
+                yield raw_k, hf_k, torch.empty(shape, dtype=dtype, device="cpu")
+                continue
+
+            buf = bytearray(nbytes)
+            mv = memoryview(buf)
+            try:
+                if workers > 1 and nbytes > BLOCK_BYTES:
+                    offsets = range(0, nbytes, BLOCK_BYTES)
+
+                    def _fetch_chunk(pos: int, _start: int = start, _nbytes: int = nbytes) -> None:
+                        take = min(BLOCK_BYTES, _nbytes - pos)
+                        mv[pos : pos + take] = remote.read(rel, data_base + _start + pos, take)
+
+                    futures = [pool.submit(_fetch_chunk, pos) for pos in offsets]
+                    for fut in futures:
+                        fut.result()
+                else:
+                    for pos in range(0, nbytes, BLOCK_BYTES):
+                        take = min(BLOCK_BYTES, nbytes - pos)
+                        mv[pos : pos + take] = remote.read(rel, data_base + start + pos, take)
+            finally:
+                mv.release()
+            t_cpu = torch.frombuffer(buf, dtype=dtype).reshape(shape)
+            yield raw_k, hf_k, t_cpu
+            del t_cpu, buf
+
+
 def load_bvt_pair8k_layer(
     source: BvtCheckpointSource,
     *,
@@ -484,37 +577,36 @@ def load_bvt_pair8k_layer(
     staged_persistent_ids: set[int] = set()
     staged_persistent_refs: list[torch.Tensor] = []
     staged_persistent_storage_ptrs: set[int] = set()
-    with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
-        for raw_k, hf_k in entry.key_mapping.items():
-            t_cpu = fh.get_tensor(hf_k)
-            target_dt = _PERSISTENT_SHARD_DTYPES.get(raw_k)
-            if target_dt is not None:
-                if t_cpu.dtype != target_dt:
-                    # Row scales may be exported in FP32 and narrowed to FP16 for runtime kernels;
-                    # all other bank dtypes must match the shard schema fail-closed.
-                    if raw_k in _CASTABLE_SCALE_BANKS and t_cpu.dtype == torch.float32:
-                        t_cpu = t_cpu.to(dtype=target_dt)
-                    else:
-                        raise ValueError(
-                            f"BVT shard {shard_path} tensor {raw_k!r} ({hf_k!r}) has dtype "
-                            f"{t_cpu.dtype}, expected {target_dt}"
-                        )
-                if not t_cpu.is_contiguous():
-                    t_cpu = t_cpu.contiguous()
-                if torch.device(device).type == "cuda":
-                    pt = persistent_empty(t_cpu.shape, target_dt, device)
-                    pt.copy_(t_cpu)
-                    record_numeric_tensor(pt)
-                    staged_tensors[raw_k] = pt
-                    staged_persistent_ids.add(id(pt))
-                    staged_persistent_refs.append(pt)
-                    if pt.numel() > 0:
-                        staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
-                    del t_cpu
+    is_remote_shard = source_for(source.root_dir) is not None
+    for raw_k, hf_k, t_cpu in _iter_shard_tensors(source.root_dir, shard_path, entry.key_mapping):
+        target_dt = _PERSISTENT_SHARD_DTYPES.get(raw_k)
+        if target_dt is not None:
+            if t_cpu.dtype != target_dt:
+                # Row scales may be exported in FP32 and narrowed to FP16 for runtime kernels;
+                # all other bank dtypes must match the shard schema fail-closed.
+                if raw_k in _CASTABLE_SCALE_BANKS and t_cpu.dtype == torch.float32:
+                    t_cpu = t_cpu.to(dtype=target_dt)
                 else:
-                    staged_tensors[raw_k] = t_cpu
+                    raise ValueError(
+                        f"BVT shard {shard_path} tensor {raw_k!r} ({hf_k!r}) has dtype "
+                        f"{t_cpu.dtype}, expected {target_dt}"
+                    )
+            if not t_cpu.is_contiguous():
+                t_cpu = t_cpu.contiguous()
+            if torch.device(device).type == "cuda":
+                pt = persistent_empty(t_cpu.shape, target_dt, device)
+                pt.copy_(t_cpu)
+                record_numeric_tensor(pt)
+                staged_tensors[raw_k] = pt
+                staged_persistent_ids.add(id(pt))
+                staged_persistent_refs.append(pt)
+                if pt.numel() > 0:
+                    staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
+                del t_cpu
             else:
                 staged_tensors[raw_k] = t_cpu
+        else:
+            staged_tensors[raw_k] = t_cpu
 
     raw_meta = source.resolve_shard_meta(entry)
     w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
@@ -606,6 +698,7 @@ def load_bvt_pair8k_layer(
         del kept_transient_refs, persisted_rt, staged_persistent_refs, staged_tensors
         gc.collect()
 
-    release_page_cache((shard_path,))
+    if not is_remote_shard:
+        release_page_cache((shard_path,))
     gc.collect()
     return prepared
