@@ -551,7 +551,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.expert_scale_compression = expert_scale_compression
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
 
-        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot)
+        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot, world_size=shard.world_size)
         if self.config.is_exl3 or self._bvt_source is not None:
             self.trellismx_source = None
         elif trellismx_source is _UNSET:

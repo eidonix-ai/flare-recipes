@@ -741,6 +741,7 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_source: object | None = None
     is_exl3: bool = False
     bvt_tp_degree: int | None = None
+    bvt_supported_world_sizes: tuple[int, ...] | None = None
     policy: DeepSeek41TP3Policy | None = None
 
     @property
@@ -999,7 +1000,11 @@ class PreparationConfig(BasePreparationConfig):
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (int(self.bvt_tp_degree),) if self.bvt_tp_degree is not None
+                (
+                    self.bvt_supported_world_sizes
+                    if self.bvt_supported_world_sizes is not None
+                    else (int(self.bvt_tp_degree),)
+                ) if self.bvt_tp_degree is not None
                 else (
                     (1, 2, 3, 6) if self.is_exl3
                     else (

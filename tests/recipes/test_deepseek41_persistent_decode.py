@@ -1772,6 +1772,8 @@ def _make_fake_bvt33_attachment(
     cuda_index: int = 0,
     tile_layout: str = "hyb_n32k64",
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
     alphabet: str = "e4m3",
     lut_entries: int = 4096,
     per_rate_lut: bool = False,
@@ -1782,9 +1784,22 @@ def _make_fake_bvt33_attachment(
     activation: str = "silu",
     rate_k_step: tuple[int, ...] = (3, 4, 5, 6, 7, 8),
     rate_s_bits: tuple[int, ...] = (11, 11, 11, 10, 9, 8),
+    w1_rate_values: list[int] | None = None,
+    w2_rate_values: list[int] | None = None,
+    separate_w2_lut: bool = False,
 ):
     dev = torch.device("cuda", cuda_index)
     packed_sb = pd_mod._pack_bvt33_rate_s_bits(rate_s_bits, rate_k_step)
+    w1_rates_data = (
+        torch.tensor(w1_rate_values, dtype=torch.uint8)
+        if w1_rate_values is not None
+        else torch.zeros((num_experts,), dtype=torch.uint8)
+    )
+    w2_rates_data = (
+        torch.tensor(w2_rate_values, dtype=torch.uint8)
+        if w2_rate_values is not None
+        else torch.zeros((num_experts,), dtype=torch.uint8)
+    )
     rt = SimpleNamespace(
         is_bvt33_pair8k=True,
         is_bvt32=True,
@@ -1793,6 +1808,8 @@ def _make_fake_bvt33_attachment(
         deterministic_output=True,
         tile_layout=tile_layout,
         sign_xor_mode=sign_xor_mode,
+        w1_sign_xor_mode=(w1_sign_xor_mode or sign_xor_mode),
+        w2_sign_xor_mode=(w2_sign_xor_mode or sign_xor_mode),
         alphabet=alphabet,
         lut_entries=lut_entries,
         per_rate_lut=per_rate_lut,
@@ -1807,13 +1824,18 @@ def _make_fake_bvt33_attachment(
         regime1_max_m=1024,
         w1_codes=_fake_cuda((1024,), torch.uint8, cuda_index=cuda_index),
         w1_expert_offsets=_fake_cuda((num_experts + 1,), torch.int64, cuda_index=cuda_index),
-        w1_expert_rates=_fake_cuda((num_experts,), torch.uint8, cuda_index=cuda_index),
+        w1_expert_rates=_FakeCudaTensor(w1_rates_data, cuda_index=cuda_index),
         w1_row_scales=_fake_cuda((num_experts, 2 * inter_local), torch.float16, cuda_index=cuda_index),
         w2_codes=_fake_cuda((1024,), torch.uint8, cuda_index=cuda_index),
         w2_expert_offsets=_fake_cuda((num_experts + 1,), torch.int64, cuda_index=cuda_index),
-        w2_expert_rates=_fake_cuda((num_experts,), torch.uint8, cuda_index=cuda_index),
+        w2_expert_rates=_FakeCudaTensor(w2_rates_data, cuda_index=cuda_index),
         w2_row_scales=_fake_cuda((num_experts, hidden), torch.float16, cuda_index=cuda_index),
         pair8k_lut_u8=_fake_cuda((lut_entries * 2,), torch.uint8, cuda_index=cuda_index),
+        w2_lut_u16=(
+            _fake_cuda((4096,), torch.uint16, cuda_index=cuda_index)
+            if separate_w2_lut
+            else None
+        ),
     )
     prog_spec = SimpleNamespace(
         is_bvt33_pair8k=True,
@@ -1821,6 +1843,8 @@ def _make_fake_bvt33_attachment(
         is_v9_e2m1=True,
         tile_layout=tile_layout,
         sign_xor_mode=sign_xor_mode,
+        w1_sign_xor_mode=(w1_sign_xor_mode or sign_xor_mode),
+        w2_sign_xor_mode=(w2_sign_xor_mode or sign_xor_mode),
         alphabet=alphabet,
         lut_entries=lut_entries,
         per_rate_lut=per_rate_lut,
@@ -2188,3 +2212,213 @@ def test_bvt33_plan_query_validation_run_eager_contract_and_aot_tracing(monkeypa
         src = mod_file.read_text(encoding="utf-8")
         for forbidden in ("bvt5" + "_int8", "bvt_pair" + "_int8"):
             assert forbidden not in src
+
+
+def test_bvt33_dual_plane_mixed_modes_w2_lut_routing_and_safe_fallback(monkeypatch):
+    """Verify dual-plane / mixed-mode / w2_lut layers safely fall back when megakernel lacks support."""
+    from b12x.moe.fused_moe import trellismx_p8 as _tmx_p8_mod
+
+    cfg = _sample_text_config()
+    cuda0 = torch.device("cuda:0")
+    shard1 = TensorParallelShard(0, 1)
+    monkeypatch.setattr(pd_mod, "_b12x_decode_is_supported", lambda _dev, **kw: True)
+    monkeypatch.setattr(pd_mod, "get_active_sm_count", lambda _dev: 64)
+
+    base_w = _make_passing_w4a8_weights(inter_local=1152, shared_inter=1152, num_experts=8)
+    fake_layout = SimpleNamespace(sync_bytes=256, work_bytes=4096, total_bytes=4352)
+
+    def _stock_single_plane_compile(
+        ordinal=0, *, sign_xor_mode="hash_msb_d2", tile_layout="hyb_n32k64", **kw
+    ):
+        return None
+
+    def _dual2_capable_compile(
+        ordinal=0,
+        *,
+        sign_xor_mode="hash_msb_d2",
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        allow_dual2_w1=False,
+        allow_dual2_w2=False,
+        has_w2_lut=False,
+        tile_layout="hyb_n32k64",
+        **kw,
+    ):
+        return None
+
+    # Mixed profile: W1 single-plane (hash_msb_d2), W2 dual-plane Vernier {8, 9, 10, 12} (pair_msb_swap + w2_lut).
+    att_mixed = _make_fake_bvt33_attachment(
+        inter_local=1152,
+        num_experts=8,
+        sign_xor_mode="hash_msb_d2",
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_rate_values=[0, 1, 3, 5, 6, 7, 5, 6],
+        w2_rate_values=[7, 12, 8, 9, 10, 12, 8, 9],
+        separate_w2_lut=True,
+    )
+    monkeypatch.setattr(
+        _tmx_p8_mod, "trellismx_p8_attachment", lambda _e: SimpleNamespace(require_live=lambda: att_mixed)
+    )
+
+    # Case 1: Stock single-plane compile_bvt33_decode_layer -> MUST NOT route to backend="bvt33";
+    #         must safely fall back to 3-stage trellismx_p8 (bvt32_h128).
+    monkeypatch.setattr(
+        pd_mod,
+        "_b12x_bvt33_decode_exports",
+        lambda: (None, _stock_single_plane_compile, lambda _buf, _l: None, lambda **kw: fake_layout),
+    )
+    res_fb = inspect_persistent_decode_layer(
+        base_w, text_config=cfg, shard=shard1, tokens=8, mode="decode", runtime=None, device=cuda0
+    )
+    assert res_fb is not None
+    assert res_fb[0].backend == "trellismx_p8"
+    assert res_fb[0].p8_input_mode == "bvt32_h128"
+
+    # Case 2: Dual-plane-capable compile_bvt33_decode_layer -> routes to backend="bvt33" with all fields wired.
+    monkeypatch.setattr(
+        pd_mod,
+        "_b12x_bvt33_decode_exports",
+        lambda: (None, _dual2_capable_compile, lambda _buf, _l: None, lambda **kw: fake_layout),
+    )
+    res_dual = inspect_persistent_decode_layer(
+        base_w, text_config=cfg, shard=shard1, tokens=8, mode="decode", runtime=None, device=cuda0
+    )
+    assert res_dual is not None
+    spec_d, tensors_d, _att_d = res_dual
+    assert spec_d.backend == "bvt33"
+    assert spec_d.bvt_w1_sign_xor_mode == "hash_msb_d2"
+    assert spec_d.bvt_w2_sign_xor_mode == "pair_msb_swap"
+    assert spec_d.bvt_allow_dual2_w1 is False
+    assert spec_d.bvt_allow_dual2_w2 is True
+    assert spec_d.bvt_has_w2_lut is True
+    assert tensors_d["w2_lut_u16"] is not None
+    assert tensors_d["w2_lut_u16"].dtype == torch.uint16
+
+    # Verify _bvt33_kwargs forwards the per-matrix dual2 compile args and run_eager forwards w2_lut_u16.
+    layer = PreparedPersistentDecodeLayer(
+        spec_d,
+        tensors_d,
+        runtime=None,
+        p8_attachment=_att_d,
+    )
+    bvt_kw = layer._bvt33_kwargs(
+        pd_mod.PersistentDecodePlanConfig(transport="bypass", use_pdl=True),
+        device_slot_selection=False,
+        slot_bias=0,
+    )
+    assert bvt_kw["w1_sign_xor_mode"] == "hash_msb_d2"
+    assert bvt_kw["w2_sign_xor_mode"] == "pair_msb_swap"
+    assert bvt_kw["allow_dual2_w1"] is False
+    assert bvt_kw["allow_dual2_w2"] is True
+    assert bvt_kw["has_w2_lut"] is True
+
+    captured_runner_kw: dict[str, object] = {}
+    layer._runners = {(False, 0): lambda **kw: captured_runner_kw.update(kw)}
+    layer.device = torch.device("cpu")
+    layer.run_eager(
+        attn_out=torch.zeros((2, 8, 512), dtype=torch.bfloat16),
+        resid_in=torch.zeros((2, 4, 5120), dtype=torch.bfloat16),
+        positions=None,
+        cos_sin=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        token_scale=None,
+        attn_post_in=None,
+        attn_comb_in=None,
+        attn_pre_in=None,
+        ffn_post_in=None,
+        ffn_comb_in=None,
+        scratch=torch.zeros((256,), dtype=torch.uint8),
+        work_scratch=torch.zeros((1024,), dtype=torch.uint8),
+        p8_scratch=None,
+        resid_out=torch.zeros((2, 4, 5120), dtype=torch.bfloat16),
+        next_pre_mix=torch.zeros((2, 4), dtype=torch.float32),
+        next_y_norm=None,
+        next_y_fp8=None,
+        next_y_sf_rows=None,
+        next_y_sf_mma=None,
+        stream_mean=None,
+        head_hidden=None,
+    )
+    assert captured_runner_kw["w2_lut_u16"] is tensors_d["w2_lut_u16"]
+
+    # Case 3: PersistentDecodePlanQuery rejects mismatched dual2 + hash_msb_d2 fail-closed.
+    q_mixed = PersistentDecodePlanQuery(
+        backend="bvt33",
+        hidden_size=5120,
+        inter_local=1152,
+        experts=8,
+        top_k=6,
+        local_groups=8,
+        rank_dim=1024,
+        group_width=4096,
+        shared_inter=1152,
+        world_size=1,
+        max_tokens=8,
+        weight_pack="bvt33_hyb_n32k64",
+        csf_inline=False,
+        wire_mode="bf16",
+        mlp_transport="bypass",
+        epilogue_mode=EPILOGUE_POST_ONLY,
+        has_attn_fn=True,
+        run_ffn_fn=True,
+        write_stream_mean=False,
+        has_token_scale=False,
+        fuse_inv_rope=False,
+        fn_is_bf16=False,
+        norm_is_bf16=True,
+        score_func="sigmoid",
+        renormalize=True,
+        has_correction_bias=True,
+        has_image_bias=False,
+        has_valid_tokens=False,
+        bias_is_bf16=False,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        norm_eps=1e-20,
+        sinkhorn_iters=20,
+        swiglu_limit=10.0,
+        emit_next_mxfp8=False,
+        num_banks=1,
+        bvt_tile_layout="hyb_n32k64",
+        bvt_sign_xor_mode="hash_msb_d2",
+        bvt_w1_sign_xor_mode="hash_msb_d2",
+        bvt_w2_sign_xor_mode="pair_msb_swap",
+        bvt_allow_dual2_w1=False,
+        bvt_allow_dual2_w2=True,
+        bvt_has_w2_lut=True,
+        bvt_apply_h128_mid=True,
+        bvt_lut_entries=4096,
+        bvt_rate_k_step=(3, 4, 5, 6, 7, 8),
+        bvt_rate_s_bits=(11, 11, 11, 10, 9, 8),
+    )
+    PERSISTENT_DECODE_TUNING.validate_query(q_mixed, None)
+    with pytest.raises(ValueError, match="bvt_w2_sign_xor_mode='pair_msb_swap'"):
+        PERSISTENT_DECODE_TUNING.validate_query(replace(q_mixed, bvt_w2_sign_xor_mode="hash_msb_d2"), None)
+    with pytest.raises(ValueError, match="bvt_w1_sign_xor_mode='pair_msb_swap'"):
+        PERSISTENT_DECODE_TUNING.validate_query(replace(q_mixed, bvt_allow_dual2_w1=True), None)
+
+    # Case 4: Dual2 rate paired with hash_msb_d2 or reserved rate {2, 4, 11} falls back out of bvt33.
+    for bad_att in (
+        _make_fake_bvt33_attachment(
+            inter_local=1152,
+            num_experts=8,
+            sign_xor_mode="hash_msb_d2",
+            w2_rate_values=[7, 8, 7, 7, 7, 7, 7, 7],
+        ),
+        _make_fake_bvt33_attachment(
+            inter_local=1152,
+            num_experts=8,
+            sign_xor_mode="pair_msb_swap",
+            w2_rate_values=[7, 11, 7, 7, 7, 7, 7, 7],
+        ),
+    ):
+        monkeypatch.setattr(
+            _tmx_p8_mod, "trellismx_p8_attachment", lambda _e, _a=bad_att: SimpleNamespace(require_live=lambda: _a)
+        )
+        res_bad = inspect_persistent_decode_layer(
+            base_w, text_config=cfg, shard=shard1, tokens=8, mode="decode", runtime=None, device=cuda0
+        )
+        assert res_bad is not None
+        assert res_bad[0].backend == "trellismx_p8"
