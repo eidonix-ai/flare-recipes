@@ -290,6 +290,7 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
+    use_memop_sync: bool = False,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
     from b12x.comm.pcie import DmaAllReduce
@@ -303,6 +304,7 @@ def create_dma_all_reduce_runtime(
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
+        use_memop_sync=bool(use_memop_sync),
     )
 
 
@@ -315,6 +317,7 @@ def create_prefill_dma_all_reduce_runtime(
     ipc=None,
     element_bytes=2,
     async_transfer_enabled: bool = False,
+    use_memop_sync: bool = False,
 ):
     """Allocate a copy-engine prefill all-reduce runtime, or return None when AsyncTransfer is active.
 
@@ -331,6 +334,7 @@ def create_prefill_dma_all_reduce_runtime(
         hidden_size=hidden_size,
         ipc=ipc,
         element_bytes=element_bytes,
+        use_memop_sync=use_memop_sync,
     )
 
 
@@ -381,6 +385,10 @@ def _collective_reserve_sms(runtime) -> int:
         if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
             return 16
         return min(blocks, 32)
+    from b12x.comm import pcie
+
+    if isinstance(runtime, pcie.DmaAllReduce) and getattr(runtime, "_use_memop_sync", False):
+        return 0
     return 2
 
 
