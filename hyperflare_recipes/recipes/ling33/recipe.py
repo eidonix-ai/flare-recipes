@@ -141,6 +141,19 @@ class Ling33Parameters(RecipeParameters):
         status_label=lambda v: f"dspark={Path(v).name}" if v else None,
     )
 
+    def filter_world_sizes(
+        self, sizes: tuple[int, ...], context: ParameterContext
+    ) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(sizes, context)
+        snap = getattr(context, "snapshot", None)
+        if snap is not None:
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+            bvt_src = detect_bvt_checkpoint(snap)
+            if bvt_src is not None:
+                sizes = tuple(size for size in sizes if bvt_src.supports_world_size(size))
+        return sizes
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         snap = getattr(context, "snapshot", None)
         ws = context.world_size
@@ -157,7 +170,7 @@ class Ling33Parameters(RecipeParameters):
                     ws, vision=vision_on, host_embedding=self.host_embedding
                 )
                 non_routed = est["total"] - est["routed_moe"]
-                bvt_routed = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                bvt_routed = estimate_bvt_rank_bytes(bvt_src, rank=0, world_size=ws)
                 return max(1, int(non_routed + bvt_routed))
         return weights_bytes
 

@@ -394,6 +394,13 @@ class Glm54Parameters(RecipeParameters):
         sizes = super().filter_world_sizes(sizes, context)
         if self.dcp:
             sizes = tuple(size for size in sizes if size == _DCP_DEGREE)
+        snap = getattr(context, "snapshot", None)
+        if snap is not None:
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+            bvt_src = detect_bvt_checkpoint(snap)
+            if bvt_src is not None:
+                sizes = tuple(size for size in sizes if bvt_src.supports_world_size(size))
         return sizes
 
     def without_speculation(self) -> Glm54Parameters:
@@ -489,7 +496,7 @@ class Glm54Parameters(RecipeParameters):
                 speculating = self.speculation is not None
                 draft_active = speculating and self.speculation.draft_tokens > 0
                 online_mxfp8 = self.online_mxfp8.enabled
-                exp_bytes_per_rank = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                exp_bytes_per_rank = estimate_bvt_rank_bytes(bvt_src, rank=0, world_size=ws)
                 dense_per_rank = 0
                 if not self.host_embedding:
                     dense_per_rank += _EMBED_BYTES

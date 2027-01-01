@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared, fail-closed standalone Hugging Face BVT (PAIR8K) MoE checkpoint loader.
+"""Shared, fail-closed standalone Hugging Face BVT (PAIR8K / HYB-E4M3) MoE checkpoint loader.
 
 Auto-detects checkpoints declaring ``quantization_config.quant_method == "bvt"``
-with a companion ``bvt_manifest.json`` and loads per-rank Pure-CuTeDSL BVT v3.3
-PAIR8K routed MoE layers directly into ``CoreStorage`` without unpacking or
-environment-variable toggles.
+with a companion ``bvt_manifest.json`` and loads per-rank Pure-CuTeDSL BVT v3.3 / v4.1
+routed MoE layers directly into ``CoreStorage`` without unpacking or environment-variable
+toggles. Supports fail-closed, bit-exact online TP-splitting
+(``world_size = S * tp_degree``, ``S >= 1``) for ``tile_layout == "hyb_n32k64"``.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import gc
 import hashlib
 import json
 import os
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,7 @@ __all__ = [
     "detect_bvt_checkpoint",
     "estimate_bvt_rank_bytes",
     "load_bvt_pair8k_layer",
+    "slice_bvt_n32k64_shard",
 ]
 
 _SUPPORTED_CODEC_CONTRACTS = frozenset({"bvt_pair_e4m3_v1"})
@@ -47,9 +50,30 @@ _REQUIRED_SHARD_TENSORS = (
     "w2_expert_rates",
     "w2_row_scales",
 )
+_ALLOWED_LUT_TENSOR_KEYS = frozenset(
+    {
+        "codebook_lut_u16",
+        "pair8k_lut_u16",
+        "codebook_lut_u8",
+        "pair8k_lut_u8",
+    }
+)
+_SHARDED_TENSOR_KEYS = frozenset({"w1_codes", "w2_codes", "w1_row_scales"})
+_N32K64_RATE_SB_BYTES: dict[int, int] = {
+    0: 384,   # R150 (k_step=3)
+    1: 512,   # R200 (k_step=4)
+    3: 640,   # R250 (k_step=5)
+    5: 768,   # R300 (k_step=6)
+    6: 896,   # R350 (k_step=7)
+    7: 1024,  # R400 (k_step=8)
+    8: 1280,  # R500_DUAL2 (R250 + R250)
+    12: 1152, # R450_DUAL2 (R250 + R200)
+}
+_N32K64_DUAL2_RATE_IDS = frozenset({8, 12})
 
 
 _TOP_LEVEL_META_KEYS = (
+    "gated",
     "activation",
     "clamp_scale",
     "apply_h128_in",
@@ -65,6 +89,41 @@ _TOP_LEVEL_META_KEYS = (
     "hidden_in",
     "intermediate",
 )
+
+
+def _allowed_shard_tensor_keys(meta: dict[str, Any]) -> frozenset[str]:
+    allowed = set(_REQUIRED_SHARD_TENSORS) | set(_ALLOWED_LUT_TENSOR_KEYS)
+    lut_meta = meta.get("lut")
+    if isinstance(lut_meta, dict):
+        tname = str(lut_meta.get("tensor_name") or "").strip()
+        if tname:
+            allowed.add(tname)
+    return frozenset(allowed)
+
+
+def _read_safetensors_tensor_sizes(path: Path) -> dict[str, int] | None:
+    """Read exact tensor byte sizes from a safetensors header without touching tensor payloads."""
+    try:
+        st_size = path.stat().st_size
+        if st_size < 8:
+            return None
+        with path.open("rb") as fh:
+            hdr_len = struct.unpack("<Q", fh.read(8))[0]
+            if hdr_len == 0 or 8 + hdr_len > st_size:
+                return None
+            header = json.loads(fh.read(hdr_len).decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        sizes: dict[str, int] = {}
+        for name, info in header.items():
+            if name == "__metadata__" or not isinstance(info, dict):
+                continue
+            offsets = info.get("data_offsets")
+            if isinstance(offsets, list) and len(offsets) == 2:
+                sizes[name] = int(offsets[1]) - int(offsets[0])
+        return sizes
+    except (OSError, ValueError, struct.error, UnicodeDecodeError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -107,14 +166,113 @@ class BvtCheckpointSource:
             merged["lut"] = dict(top_lut)
         return merged
 
-    def require_tp_degree(self, world_size: int) -> None:
-        """Fail closed when serving ``world_size`` does not match pre-sharded ``tp_degree``."""
-        if int(world_size) != int(self.tp_degree):
+    def split_factor_for(self, world_size: int) -> int:
+        """Validate ``world_size`` and return online TP split factor ``S = world_size // tp_degree``.
+
+        Supports exact match (``S == 1``) for all BVT layouts and fail-closed, bit-exact
+        online TP splitting (``S > 1``) for ``tile_layout == "hyb_n32k64"`` checkpoints
+        whose split local intermediate satisfies Hadamard/superblock alignment.
+        """
+        ws = int(world_size)
+        src_tp = int(self.tp_degree)
+        if ws <= 0:
             raise ValueError(
-                f"BVT checkpoint {self.root_dir} is pre-sharded for tp_degree={self.tp_degree}, "
-                f"but serving requested --gpus count={int(world_size)} "
-                "(online TP re-sharding is not enabled for standalone BVT checkpoints)"
+                f"Invalid serving world_size={ws} for BVT checkpoint {self.root_dir}"
             )
+        if ws < src_tp:
+            raise ValueError(
+                f"BVT checkpoint {self.root_dir} is pre-sharded for tp_degree={src_tp}, "
+                f"which cannot be merged to smaller world_size={ws} "
+                "(merging distinct w2_row_scales across source shards is unsupported)"
+            )
+        if ws % src_tp != 0:
+            raise ValueError(
+                f"BVT checkpoint {self.root_dir} has tp_degree={src_tp}, "
+                f"which does not evenly divide requested world_size={ws}"
+            )
+        split_factor = ws // src_tp
+        if split_factor == 1:
+            return 1
+
+        for entry in self.shards.values():
+            meta = self.resolve_shard_meta(entry)
+            tile_layout = str(meta.get("tile_layout") or "").strip()
+            if tile_layout != "hyb_n32k64":
+                raise ValueError(
+                    f"Online TP splitting ({src_tp} -> {ws}, split_factor={split_factor}) for "
+                    f"BVT checkpoint {self.root_dir} requires tile_layout='hyb_n32k64'; "
+                    f"shard (layer={entry.layer}, rank={entry.rank}) has tile_layout={tile_layout!r}"
+                )
+            if bool(meta.get("w2_output_h512_fused", False)):
+                raise ValueError(
+                    f"Online TP splitting ({src_tp} -> {ws}) is unsupported when "
+                    f"w2_output_h512_fused=True (layer={entry.layer}, rank={entry.rank})"
+                )
+            src_inter_raw = meta.get("intermediate")
+            if src_inter_raw is None or int(src_inter_raw) <= 0:
+                raise ValueError(
+                    f"Online TP splitting ({src_tp} -> {ws}) requires explicit positive "
+                    f"'intermediate' metadata in shard (layer={entry.layer}, rank={entry.rank})"
+                )
+            src_inter = int(src_inter_raw)
+            if src_inter % split_factor != 0:
+                raise ValueError(
+                    f"Cannot split BVT shard (layer={entry.layer}, rank={entry.rank}) "
+                    f"intermediate={src_inter} by split_factor={split_factor} "
+                    f"(world_size={ws}, tp_degree={src_tp})"
+                )
+            sub_inter = src_inter // split_factor
+            apply_h128_mid = bool(meta.get("apply_h128_mid", True))
+            req_align = 128 if apply_h128_mid else 64
+            if sub_inter < 128 or sub_inter > 4096 or (sub_inter % req_align) != 0:
+                raise ValueError(
+                    f"Online TP splitting ({src_tp} -> {ws}) yields local intermediate={sub_inter} "
+                    f"for shard (layer={entry.layer}, rank={entry.rank}), violating alignment "
+                    f"(requires 128 <= I_sub <= 4096 and I_sub % {req_align} == 0 for "
+                    f"apply_h128_mid={apply_h128_mid})"
+                )
+            hidden_raw = meta.get("hidden_in")
+            if hidden_raw is not None and (int(hidden_raw) <= 0 or int(hidden_raw) % 64 != 0):
+                raise ValueError(
+                    f"Online TP splitting ({src_tp} -> {ws}) requires hidden_in % 64 == 0; "
+                    f"got hidden_in={hidden_raw!r} in shard (layer={entry.layer}, rank={entry.rank})"
+                )
+            allowed_keys = _allowed_shard_tensor_keys(meta)
+            extra_keys = sorted(set(entry.key_mapping.keys()) - allowed_keys)
+            if extra_keys:
+                raise ValueError(
+                    f"Online TP splitting ({src_tp} -> {ws}) rejected unexpected tensor keys "
+                    f"{extra_keys} in shard (layer={entry.layer}, rank={entry.rank})"
+                )
+        return split_factor
+
+    def require_tp_degree(self, world_size: int) -> None:
+        """Fail closed when serving ``world_size`` is incompatible with this checkpoint."""
+        self.split_factor_for(world_size)
+
+    def supports_world_size(self, world_size: int) -> bool:
+        """Return whether ``world_size`` is supported (exact or via fail-closed online TP split)."""
+        try:
+            self.split_factor_for(world_size)
+            return True
+        except ValueError:
+            return False
+
+    def resolve_source_shard(
+        self, layer: int, tp_rank: int, world_size: int
+    ) -> tuple[BvtLayerShardEntry, int, int]:
+        """Map serving ``(layer, tp_rank, world_size)`` to ``(source_entry, split_factor, sub_idx)``."""
+        ws = int(world_size)
+        rk = int(tp_rank)
+        split_factor = self.split_factor_for(ws)
+        if not (0 <= rk < ws):
+            raise ValueError(
+                f"Serving tp_rank={rk} out of range for world_size={ws} "
+                f"on BVT checkpoint {self.root_dir}"
+            )
+        src_rank = rk // split_factor
+        sub_idx = rk % split_factor
+        return self.require_shard(layer, src_rank), split_factor, sub_idx
 
     def require_shard(self, layer: int, rank: int) -> BvtLayerShardEntry:
         """Return validated shard entry or raise ``FileNotFoundError`` (zero silent fallback)."""
@@ -276,29 +434,403 @@ def detect_bvt_checkpoint(
     return source
 
 
-def estimate_bvt_rank_bytes(source: BvtCheckpointSource, *, rank: int = 0) -> int:
-    """Return exact total resident byte size of all BVT routed expert tensors on one TP rank."""
+def _lut_bytes_from_meta(meta: dict[str, Any], ledger: dict[str, Any] | None = None) -> int:
+    if isinstance(ledger, dict) and "lut_bytes" in ledger:
+        return int(ledger["lut_bytes"])
+    lut_cfg = meta.get("lut") if isinstance(meta.get("lut"), dict) else {}
+    lut_entries = int(lut_cfg.get("lut_entries", 4096))
+    num_luts = int(lut_cfg.get("num_luts", 1))
+    return lut_entries * 2 * num_luts
+
+
+def estimate_bvt_rank_bytes(
+    source: BvtCheckpointSource,
+    *,
+    rank: int = 0,
+    world_size: int | None = None,
+) -> int:
+    """Return exact total resident byte size of all BVT routed expert tensors on one TP rank.
+
+    When ``world_size`` exceeds ``source.tp_degree`` (online TP splitting by ``S = world_size // tp_degree``),
+    sharded tensors (``w1_codes``, ``w2_codes``, ``w1_row_scales``) scale by ``1 / S`` while
+    replicated tensors (``w2_row_scales``, per-expert offsets/rates, and codebook LUT) remain un-divided.
+    """
+    ws = int(source.tp_degree) if world_size is None else int(world_size)
+    split_factor = source.split_factor_for(ws)
     rk = int(rank)
+    if not (0 <= rk < ws):
+        raise ValueError(
+            f"rank={rk} out of range for world_size={ws} on BVT checkpoint {source.root_dir}"
+        )
+    src_rk = rk // split_factor
     total = 0
     for li in source.layers:
-        entry = source.require_shard(li, rk)
+        entry = source.require_shard(li, src_rk)
         meta = source.resolve_shard_meta(entry)
         ledger = meta.get("byte_ledger")
-        if isinstance(ledger, dict) and ledger.get("total_resident_bytes"):
-            if "lut_bytes" in ledger:
-                lut_bytes = int(ledger["lut_bytes"])
+        if split_factor == 1:
+            if isinstance(ledger, dict) and ledger.get("total_resident_bytes"):
+                lut_bytes = _lut_bytes_from_meta(meta, ledger)
+                total += int(ledger["total_resident_bytes"]) + lut_bytes
             else:
-                lut_cfg = meta.get("lut") if isinstance(meta.get("lut"), dict) else {}
-                lut_entries = int(lut_cfg.get("lut_entries", 4096))
-                num_luts = int(lut_cfg.get("num_luts", 1))
-                lut_bytes = lut_entries * 2 * num_luts
-            total += int(ledger["total_resident_bytes"]) + lut_bytes
+                total += (source.root_dir / entry.file).stat().st_size
+            continue
+
+        if isinstance(ledger, dict) and ledger.get("total_resident_bytes"):
+            lut_bytes = _lut_bytes_from_meta(meta, ledger)
+            total_res = int(ledger["total_resident_bytes"])
+            if "w2_row_scales_bytes" in ledger or "metadata_bytes" in ledger:
+                replicated = int(ledger.get("w2_row_scales_bytes", 0)) + int(
+                    ledger.get("metadata_bytes", 0)
+                )
+            elif meta.get("num_experts") is not None and meta.get("hidden_in") is not None:
+                est_rep = int(meta["num_experts"]) * (int(meta["hidden_in"]) * 2 + 18)
+                replicated = est_rep if est_rep <= total_res else 0
+            else:
+                replicated = 0
+            sharded = max(0, total_res - replicated)
+            total += (sharded + split_factor - 1) // split_factor + replicated + lut_bytes
+            continue
+
+        shard_path = source.root_dir / entry.file
+        sf_sizes = _read_safetensors_tensor_sizes(shard_path)
+        if sf_sizes is not None and all(hf_k in sf_sizes for hf_k in entry.key_mapping.values()):
+            layer_bytes = 0
+            for raw_k, hf_k in entry.key_mapping.items():
+                nbytes = sf_sizes[hf_k]
+                if raw_k in _SHARDED_TENSOR_KEYS:
+                    layer_bytes += (nbytes + split_factor - 1) // split_factor
+                else:
+                    layer_bytes += nbytes
+            total += layer_bytes
         else:
-            total += (source.root_dir / entry.file).stat().st_size
+            st_size = shard_path.stat().st_size
+            lut_bytes = _lut_bytes_from_meta(meta)
+            if meta.get("num_experts") is not None and meta.get("hidden_in") is not None:
+                est_rep = int(meta["num_experts"]) * (int(meta["hidden_in"]) * 2 + 18) + lut_bytes
+                if est_rep <= st_size:
+                    total += (st_size - est_rep + split_factor - 1) // split_factor + est_rep
+                else:
+                    total += (st_size + split_factor - 1) // split_factor
+            else:
+                total += (st_size + split_factor - 1) // split_factor
     return total
 
 
+def _validate_n32k64_split_geometry(
+    *,
+    split_factor: int,
+    sub_idx: int,
+    num_experts: int,
+    hidden_size: int,
+    src_intermediate: int,
+    apply_h128_mid: bool,
+) -> int:
+    sf = int(split_factor)
+    si = int(sub_idx)
+    if sf < 1:
+        raise ValueError(f"split_factor must be >= 1, got {sf}")
+    if not (0 <= si < sf):
+        raise ValueError(f"sub_idx={si} out of range for split_factor={sf}")
+    if int(num_experts) <= 0:
+        raise ValueError(f"num_experts must be positive, got {num_experts}")
+    if int(hidden_size) <= 0 or int(hidden_size) % 64 != 0:
+        raise ValueError(f"hyb_n32k64 TP-split requires hidden_size % 64 == 0, got {hidden_size}")
+    if int(src_intermediate) <= 0 or int(src_intermediate) % sf != 0:
+        raise ValueError(
+            f"src_intermediate={src_intermediate} is not divisible by split_factor={sf}"
+        )
+    local_inter = int(src_intermediate) // sf
+    if sf > 1:
+        req_align = 128 if apply_h128_mid else 64
+        if local_inter < 128 or local_inter > 4096 or (local_inter % req_align) != 0:
+            raise ValueError(
+                f"hyb_n32k64 TP-split yields local_intermediate={local_inter}, violating "
+                f"128 <= I_sub <= 4096 and I_sub % {req_align} == 0 (apply_h128_mid={apply_h128_mid})"
+            )
+    return local_inter
+
+
+def _validate_expert_rates_and_offsets(
+    offsets: torch.Tensor,
+    rates: torch.Tensor,
+    *,
+    num_experts: int,
+    sign_xor_mode: str,
+    label: str,
+) -> tuple[list[int], list[int]]:
+    if offsets.ndim != 1 or int(offsets.shape[0]) != int(num_experts):
+        raise ValueError(
+            f"{label}_expert_offsets shape {tuple(offsets.shape)} != ({num_experts},)"
+        )
+    if rates.ndim != 1 or int(rates.shape[0]) != int(num_experts):
+        raise ValueError(
+            f"{label}_expert_rates shape {tuple(rates.shape)} != ({num_experts},)"
+        )
+    if offsets.is_floating_point() or offsets.dtype == torch.bool:
+        raise ValueError(f"{label}_expert_offsets must be an integer tensor, got {offsets.dtype}")
+    if rates.is_floating_point() or rates.dtype == torch.bool:
+        raise ValueError(f"{label}_expert_rates must be an integer tensor, got {rates.dtype}")
+    off_list = [int(x) for x in offsets.detach().cpu().to(torch.int64).tolist()]
+    rate_list = [int(x) for x in rates.detach().cpu().to(torch.int64).tolist()]
+    for e, rid in enumerate(rate_list):
+        if rid not in _N32K64_RATE_SB_BYTES:
+            raise ValueError(
+                f"Unsupported hyb_n32k64 rate_id={rid} for {label} expert {e}; "
+                f"expected one of {sorted(_N32K64_RATE_SB_BYTES)}"
+            )
+        if rid in _N32K64_DUAL2_RATE_IDS and sign_xor_mode != "pair_msb_swap":
+            raise ValueError(
+                f"Dual-plane Vernier rate_id={rid} for {label} expert {e} requires "
+                f"sign_xor_mode='pair_msb_swap'; got {sign_xor_mode!r}"
+            )
+    return off_list, rate_list
+
+
+def _slice_n32k64_w1_codes(
+    w1_codes_full: torch.Tensor,
+    w1_offsets_list: list[int],
+    w1_rates_list: list[int],
+    *,
+    num_experts: int,
+    hidden_size: int,
+    src_intermediate: int,
+    local_intermediate: int,
+    sub_idx: int,
+    gated: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if w1_codes_full.ndim != 1 or w1_codes_full.dtype != torch.uint8:
+        raise ValueError(
+            f"w1_codes must be 1D uint8, got shape={tuple(w1_codes_full.shape)} dtype={w1_codes_full.dtype}"
+        )
+    if not w1_codes_full.is_contiguous():
+        w1_codes_full = w1_codes_full.contiguous()
+    total_src_bytes = int(w1_codes_full.numel())
+    n_n32_src = int(src_intermediate) // 32
+    n_n32_sub = int(local_intermediate) // 32
+    n_k64_w1 = (int(hidden_size) + 63) // 64
+    planes = 2 if gated else 1
+
+    dst_offsets: list[int] = []
+    spans: list[tuple[int, int, int, int]] = []  # (s_off, row_bytes, dst_off, half_bytes)
+    cur_dst = 0
+    prev_end = 0
+    for e in range(int(num_experts)):
+        s_off = w1_offsets_list[e]
+        sb_bytes = _N32K64_RATE_SB_BYTES[w1_rates_list[e]]
+        row_bytes = n_k64_w1 * sb_bytes
+        src_exp_bytes = planes * n_n32_src * row_bytes
+        half_dst_bytes = n_n32_sub * row_bytes
+        dst_exp_bytes = planes * half_dst_bytes
+        if s_off < prev_end or s_off + src_exp_bytes > total_src_bytes:
+            raise ValueError(
+                f"Invalid w1_expert_offsets[{e}]={s_off} (src_exp_bytes={src_exp_bytes}, "
+                f"prev_end={prev_end}, total_src_bytes={total_src_bytes})"
+            )
+        prev_end = s_off + src_exp_bytes
+        dst_offsets.append(cur_dst)
+        spans.append((s_off, row_bytes, cur_dst, half_dst_bytes))
+        cur_dst += dst_exp_bytes
+
+    w1_dst = torch.empty((cur_dst,), dtype=torch.uint8)
+    gate_tile_off = int(sub_idx) * n_n32_sub
+    up_tile_off = n_n32_src + gate_tile_off
+    for s_off, row_bytes, d_off, half_dst_bytes in spans:
+        g0 = s_off + gate_tile_off * row_bytes
+        w1_dst[d_off : d_off + half_dst_bytes].copy_(w1_codes_full[g0 : g0 + half_dst_bytes])
+        if gated:
+            u0 = s_off + up_tile_off * row_bytes
+            w1_dst[d_off + half_dst_bytes : d_off + 2 * half_dst_bytes].copy_(
+                w1_codes_full[u0 : u0 + half_dst_bytes]
+            )
+    return w1_dst, torch.tensor(dst_offsets, dtype=torch.int64)
+
+
+def _slice_n32k64_w1_row_scales(
+    w1_rs_full: torch.Tensor,
+    *,
+    num_experts: int,
+    src_intermediate: int,
+    local_intermediate: int,
+    sub_idx: int,
+    gated: bool,
+) -> torch.Tensor:
+    planes = 2 if gated else 1
+    expected_shape = (int(num_experts), planes * int(src_intermediate))
+    if tuple(w1_rs_full.shape) != expected_shape:
+        raise ValueError(
+            f"w1_row_scales shape {tuple(w1_rs_full.shape)} != expected {expected_shape}"
+        )
+    s0 = int(sub_idx) * int(local_intermediate)
+    s1 = s0 + int(local_intermediate)
+    if gated:
+        return torch.cat(
+            [w1_rs_full[:, s0:s1], w1_rs_full[:, int(src_intermediate) + s0 : int(src_intermediate) + s1]],
+            dim=1,
+        ).contiguous()
+    return w1_rs_full[:, s0:s1].contiguous()
+
+
+def _slice_n32k64_w2_codes(
+    w2_codes_full: torch.Tensor,
+    w2_offsets_list: list[int],
+    w2_rates_list: list[int],
+    *,
+    num_experts: int,
+    hidden_size: int,
+    src_intermediate: int,
+    local_intermediate: int,
+    sub_idx: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if w2_codes_full.ndim != 1 or w2_codes_full.dtype != torch.uint8:
+        raise ValueError(
+            f"w2_codes must be 1D uint8, got shape={tuple(w2_codes_full.shape)} dtype={w2_codes_full.dtype}"
+        )
+    if not w2_codes_full.is_contiguous():
+        w2_codes_full = w2_codes_full.contiguous()
+    total_src_bytes = int(w2_codes_full.numel())
+    n_n32_h = (int(hidden_size) + 31) // 32
+    n_k64_src = int(src_intermediate) // 64
+    n_k64_sub = int(local_intermediate) // 64
+
+    dst_offsets: list[int] = []
+    spans: list[tuple[int, int, int, int, int]] = []  # (s_off, src_bytes, d_off, dst_bytes, sb_bytes)
+    cur_dst = 0
+    prev_end = 0
+    for e in range(int(num_experts)):
+        s_off = w2_offsets_list[e]
+        sb_bytes = _N32K64_RATE_SB_BYTES[w2_rates_list[e]]
+        src_exp_bytes = n_n32_h * n_k64_src * sb_bytes
+        dst_exp_bytes = n_n32_h * n_k64_sub * sb_bytes
+        if s_off < prev_end or s_off + src_exp_bytes > total_src_bytes:
+            raise ValueError(
+                f"Invalid w2_expert_offsets[{e}]={s_off} (src_exp_bytes={src_exp_bytes}, "
+                f"prev_end={prev_end}, total_src_bytes={total_src_bytes})"
+            )
+        prev_end = s_off + src_exp_bytes
+        dst_offsets.append(cur_dst)
+        spans.append((s_off, src_exp_bytes, cur_dst, dst_exp_bytes, sb_bytes))
+        cur_dst += dst_exp_bytes
+
+    w2_dst = torch.empty((cur_dst,), dtype=torch.uint8)
+    k0 = int(sub_idx) * n_k64_sub
+    k1 = k0 + n_k64_sub
+    for s_off, src_exp_bytes, d_off, dst_exp_bytes, sb_bytes in spans:
+        src_view = w2_codes_full[s_off : s_off + src_exp_bytes].view(n_n32_h, n_k64_src, sb_bytes)
+        dst_view = w2_dst[d_off : d_off + dst_exp_bytes].view(n_n32_h, n_k64_sub, sb_bytes)
+        dst_view.copy_(src_view[:, k0:k1, :])
+    return w2_dst, torch.tensor(dst_offsets, dtype=torch.int64)
+
+
+def slice_bvt_n32k64_shard(
+    tensors: dict[str, torch.Tensor],
+    *,
+    split_factor: int,
+    sub_idx: int,
+    num_experts: int,
+    hidden_size: int,
+    src_intermediate: int,
+    gated: bool,
+    apply_h128_mid: bool = True,
+    sign_xor_mode: str = "hash_msb_d2",
+    allowed_lut_keys: frozenset[str] = _ALLOWED_LUT_TENSOR_KEYS,
+) -> dict[str, torch.Tensor]:
+    """Fail-closed, bit-exact CPU slicer for one ``hyb_n32k64`` BVT source shard.
+
+    Slices ``w1_codes``, ``w1_row_scales``, and ``w2_codes`` along the intermediate axis
+    for sub-rank ``sub_idx in [0, split_factor)``, recomputes tight 128B-aligned
+    ``w1_expert_offsets`` / ``w2_expert_offsets``, and preserves ``w2_row_scales``,
+    ``w1_expert_rates``, ``w2_expert_rates``, and the codebook LUT unchanged.
+    """
+    local_inter = _validate_n32k64_split_geometry(
+        split_factor=split_factor,
+        sub_idx=sub_idx,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        src_intermediate=src_intermediate,
+        apply_h128_mid=apply_h128_mid,
+    )
+    missing = [k for k in _REQUIRED_SHARD_TENSORS if k not in tensors]
+    if missing:
+        raise ValueError(f"Missing required BVT shard tensors: {missing}")
+    allowed = set(_REQUIRED_SHARD_TENSORS) | set(allowed_lut_keys)
+    extra = sorted(set(tensors.keys()) - allowed)
+    if extra:
+        raise ValueError(
+            f"Online TP splitting rejected unexpected BVT shard tensor keys: {extra}"
+        )
+    if int(split_factor) == 1:
+        return dict(tensors)
+
+    w1_off_list, w1_rate_list = _validate_expert_rates_and_offsets(
+        tensors["w1_expert_offsets"],
+        tensors["w1_expert_rates"],
+        num_experts=num_experts,
+        sign_xor_mode=sign_xor_mode,
+        label="w1",
+    )
+    w2_off_list, w2_rate_list = _validate_expert_rates_and_offsets(
+        tensors["w2_expert_offsets"],
+        tensors["w2_expert_rates"],
+        num_experts=num_experts,
+        sign_xor_mode=sign_xor_mode,
+        label="w2",
+    )
+    w2_rs = tensors["w2_row_scales"]
+    if tuple(w2_rs.shape) != (int(num_experts), int(hidden_size)):
+        raise ValueError(
+            f"w2_row_scales shape {tuple(w2_rs.shape)} != expected ({num_experts}, {hidden_size})"
+        )
+
+    w1_codes_sub, w1_offs_sub = _slice_n32k64_w1_codes(
+        tensors["w1_codes"],
+        w1_off_list,
+        w1_rate_list,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        src_intermediate=src_intermediate,
+        local_intermediate=local_inter,
+        sub_idx=sub_idx,
+        gated=gated,
+    )
+    w1_rs_sub = _slice_n32k64_w1_row_scales(
+        tensors["w1_row_scales"],
+        num_experts=num_experts,
+        src_intermediate=src_intermediate,
+        local_intermediate=local_inter,
+        sub_idx=sub_idx,
+        gated=gated,
+    )
+    w2_codes_sub, w2_offs_sub = _slice_n32k64_w2_codes(
+        tensors["w2_codes"],
+        w2_off_list,
+        w2_rate_list,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        src_intermediate=src_intermediate,
+        local_intermediate=local_inter,
+        sub_idx=sub_idx,
+    )
+
+    out: dict[str, torch.Tensor] = {
+        "w1_codes": w1_codes_sub,
+        "w1_expert_offsets": w1_offs_sub,
+        "w1_expert_rates": tensors["w1_expert_rates"].contiguous(),
+        "w1_row_scales": w1_rs_sub,
+        "w2_codes": w2_codes_sub,
+        "w2_expert_offsets": w2_offs_sub,
+        "w2_expert_rates": tensors["w2_expert_rates"].contiguous(),
+        "w2_row_scales": w2_rs.contiguous(),
+    }
+    for k, v in tensors.items():
+        if k not in out:
+            out[k] = v.contiguous()
+    return out
+
+
 def _drop_page_cache(path: Path) -> None:
+    if not hasattr(os, "posix_fadvise"):
+        return
     try:
         fd = os.open(str(path), os.O_RDONLY)
         try:
@@ -323,14 +855,24 @@ def load_bvt_pair8k_layer(
     global_intermediate_size: int,
     default_swiglu_limit: float = 0.0,
 ):
-    """Load one PAIR8K MoE layer from a standalone HF BVT checkpoint into ``CoreStorage``."""
+    """Load one PAIR8K / HYB-E4M3 MoE layer from a standalone HF BVT checkpoint into ``CoreStorage``.
+
+    When ``world_size = S * source.tp_degree`` with ``S > 1``, streams the parent source shard
+    ``(layer, tp_rank // S)`` on CPU, slices sub-rank ``tp_rank % S`` bit-exactly, and copies
+    only the ``1 / S`` sliced weight banks into ``CoreStorage`` persistent arenas.
+    """
     from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
     from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
     from hyperflare_recipes.components.tiered_moe.packer import layer_transient_scope
 
-    source.require_tp_degree(world_size)
-    entry = source.require_shard(layer, tp_rank)
+    entry, split_factor, sub_idx = source.resolve_source_shard(layer, tp_rank, world_size)
     shard_path = source.root_dir / entry.file
+    raw_meta = source.resolve_shard_meta(entry)
+    w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
+    activation = str(raw_meta.get("activation", "silu")).strip().lower()
+    gated = bool(raw_meta.get("gated", activation != "clamped_relu2"))
+    apply_h128_mid = bool(raw_meta.get("apply_h128_mid", True))
+    sign_xor_mode = str(raw_meta.get("sign_xor_mode") or "hash_msb_d2").strip()
 
     # Stage heavy BVT weight banks directly from host into CoreStorage persistent arenas
     # so Bvt33Pair8kNativeTPMoE reuses them zero-copy without bloating the outer transient pool.
@@ -346,33 +888,165 @@ def load_bvt_pair8k_layer(
     }
     staged_tensors: dict[str, torch.Tensor] = {}
     persisted_ptrs: set[int] = set()
-    with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
-        for raw_k, hf_k in entry.key_mapping.items():
-            t_cpu = fh.get_tensor(hf_k)
-            target_dt = _PERSISTENT_SHARD_DTYPES.get(raw_k)
-            if target_dt is not None and torch.device(device).type == "cuda":
-                if t_cpu.dtype != target_dt or not t_cpu.is_contiguous():
-                    t_cpu = t_cpu.to(dtype=target_dt).contiguous()
-                pt = persistent_empty(t_cpu.shape, target_dt, device)
-                pt.copy_(t_cpu)
-                record_numeric_tensor(pt)
-                staged_tensors[raw_k] = pt
-                persisted_ptrs.add(int(pt.data_ptr()))
-                del t_cpu
-            else:
-                staged_tensors[raw_k] = t_cpu
+    is_cuda = torch.device(device).type == "cuda"
 
-    raw_meta = source.resolve_shard_meta(entry)
-    w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
-    activation = str(raw_meta.get("activation", "silu")).strip().lower()
-    gated = bool(raw_meta.get("gated", activation != "clamped_relu2"))
+    def _stage_tensor(raw_k: str, t_cpu: torch.Tensor) -> None:
+        target_dt = _PERSISTENT_SHARD_DTYPES.get(raw_k)
+        if target_dt is not None and is_cuda:
+            if t_cpu.dtype != target_dt or not t_cpu.is_contiguous():
+                t_cpu = t_cpu.to(dtype=target_dt).contiguous()
+            pt = persistent_empty(t_cpu.shape, target_dt, device)
+            pt.copy_(t_cpu)
+            record_numeric_tensor(pt)
+            staged_tensors[raw_k] = pt
+            persisted_ptrs.add(int(pt.data_ptr()))
+        else:
+            staged_tensors[raw_k] = t_cpu
+
+    if split_factor == 1:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
+            for raw_k, hf_k in entry.key_mapping.items():
+                t_cpu = fh.get_tensor(hf_k)
+                _stage_tensor(raw_k, t_cpu)
+                del t_cpu
+    else:
+        src_inter = int(local_intermediate_size) * split_factor
+        meta_inter = raw_meta.get("intermediate")
+        if meta_inter is not None and int(meta_inter) != src_inter:
+            raise ValueError(
+                f"BVT shard (layer={layer}, src_rank={entry.rank}) declares "
+                f"intermediate={meta_inter}, expected local_intermediate_size * split_factor = "
+                f"{local_intermediate_size} * {split_factor} = {src_inter}"
+            )
+        if int(global_intermediate_size) != int(local_intermediate_size) * int(world_size):
+            raise ValueError(
+                f"BVT layer={layer} global_intermediate_size={global_intermediate_size} != "
+                f"local_intermediate_size ({local_intermediate_size}) * world_size ({world_size})"
+            )
+        meta_hidden = raw_meta.get("hidden_in")
+        if meta_hidden is not None and int(meta_hidden) != int(hidden_size):
+            raise ValueError(
+                f"BVT shard (layer={layer}, src_rank={entry.rank}) hidden_in={meta_hidden} != "
+                f"hidden_size={hidden_size}"
+            )
+        meta_experts = raw_meta.get("num_experts")
+        if meta_experts is not None and int(meta_experts) != int(num_experts):
+            raise ValueError(
+                f"BVT shard (layer={layer}, src_rank={entry.rank}) num_experts={meta_experts} != "
+                f"num_experts={num_experts}"
+            )
+        _validate_n32k64_split_geometry(
+            split_factor=split_factor,
+            sub_idx=sub_idx,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            src_intermediate=src_inter,
+            apply_h128_mid=apply_h128_mid,
+        )
+        km = entry.key_mapping
+        allowed_keys = _allowed_shard_tensor_keys(raw_meta)
+        extra_keys = sorted(set(km.keys()) - allowed_keys)
+        if extra_keys:
+            raise ValueError(
+                f"Online TP splitting rejected unexpected tensor keys {extra_keys} "
+                f"in shard (layer={layer}, src_rank={entry.rank})"
+            )
+
+        # Stream large code banks one tensor at a time on CPU, slice immediately to 1/S,
+        # stage directly into persistent arenas, and release the full source tensor.
+        with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
+            w1_off_full = fh.get_tensor(km["w1_expert_offsets"])
+            w1_rates_cpu = fh.get_tensor(km["w1_expert_rates"])
+            w2_off_full = fh.get_tensor(km["w2_expert_offsets"])
+            w2_rates_cpu = fh.get_tensor(km["w2_expert_rates"])
+
+            w1_off_list, w1_rate_list = _validate_expert_rates_and_offsets(
+                w1_off_full,
+                w1_rates_cpu,
+                num_experts=num_experts,
+                sign_xor_mode=sign_xor_mode,
+                label="w1",
+            )
+            w2_off_list, w2_rate_list = _validate_expert_rates_and_offsets(
+                w2_off_full,
+                w2_rates_cpu,
+                num_experts=num_experts,
+                sign_xor_mode=sign_xor_mode,
+                label="w2",
+            )
+            del w1_off_full, w2_off_full
+            _stage_tensor("w1_expert_rates", w1_rates_cpu)
+            _stage_tensor("w2_expert_rates", w2_rates_cpu)
+            del w1_rates_cpu, w2_rates_cpu
+
+            w1_codes_full = fh.get_tensor(km["w1_codes"])
+            w1_codes_sub, w1_offs_sub = _slice_n32k64_w1_codes(
+                w1_codes_full,
+                w1_off_list,
+                w1_rate_list,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                src_intermediate=src_inter,
+                local_intermediate=local_intermediate_size,
+                sub_idx=sub_idx,
+                gated=gated,
+            )
+            del w1_codes_full
+            _stage_tensor("w1_codes", w1_codes_sub)
+            _stage_tensor("w1_expert_offsets", w1_offs_sub)
+            del w1_codes_sub, w1_offs_sub
+
+            w1_rs_full = fh.get_tensor(km["w1_row_scales"])
+            w1_rs_sub = _slice_n32k64_w1_row_scales(
+                w1_rs_full,
+                num_experts=num_experts,
+                src_intermediate=src_inter,
+                local_intermediate=local_intermediate_size,
+                sub_idx=sub_idx,
+                gated=gated,
+            )
+            del w1_rs_full
+            _stage_tensor("w1_row_scales", w1_rs_sub)
+            del w1_rs_sub
+
+            w2_codes_full = fh.get_tensor(km["w2_codes"])
+            w2_codes_sub, w2_offs_sub = _slice_n32k64_w2_codes(
+                w2_codes_full,
+                w2_off_list,
+                w2_rate_list,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                src_intermediate=src_inter,
+                local_intermediate=local_intermediate_size,
+                sub_idx=sub_idx,
+            )
+            del w2_codes_full
+            _stage_tensor("w2_codes", w2_codes_sub)
+            _stage_tensor("w2_expert_offsets", w2_offs_sub)
+            del w2_codes_sub, w2_offs_sub
+
+            w2_rs_cpu = fh.get_tensor(km["w2_row_scales"])
+            if tuple(w2_rs_cpu.shape) != (int(num_experts), int(hidden_size)):
+                raise ValueError(
+                    f"w2_row_scales shape {tuple(w2_rs_cpu.shape)} != expected "
+                    f"({num_experts}, {hidden_size})"
+                )
+            _stage_tensor("w2_row_scales", w2_rs_cpu)
+            del w2_rs_cpu
+
+            for raw_k, hf_k in km.items():
+                if raw_k not in staged_tensors:
+                    t_cpu = fh.get_tensor(hf_k)
+                    _stage_tensor(raw_k, t_cpu)
+                    del t_cpu
+
     meta_str = {
         "codec_contract": source.codec_contract,
         "gated": "1" if gated else "0",
         "activation": activation,
         "num_experts": str(raw_meta.get("num_experts", num_experts)),
         "apply_h128_in": "1" if raw_meta.get("apply_h128_in", True) else "0",
-        "apply_h128_mid": "1" if raw_meta.get("apply_h128_mid", True) else "0",
+        "apply_h128_mid": "1" if apply_h128_mid else "0",
         "w2_output_h512_fused": "1" if w2_h512_fused else "0",
         "tp_size": str(int(world_size)),
         "rank": str(int(tp_rank)),

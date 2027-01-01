@@ -1308,9 +1308,18 @@ class Mistral5WeightLoader(DirectWeightLoader):
                 from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
 
                 moe_cfg = self.config.moe
-                _bvt_entry = self._bvt_source.require_shard(layer_idx, self.shard.rank)
+                _bvt_entry, _split_factor, _ = self._bvt_source.resolve_source_shard(
+                    layer_idx, self.shard.rank, self.shard.world_size
+                )
                 _bvt_meta = self._bvt_source.resolve_shard_meta(_bvt_entry)
-                _local_inter = int(_bvt_meta.get("intermediate", moe_cfg.expert_hidden_dim // self.shard.world_size))
+                _src_inter = int(
+                    _bvt_meta.get(
+                        "intermediate",
+                        moe_cfg.expert_hidden_dim // self._bvt_source.tp_degree,
+                    )
+                )
+                _local_inter = _src_inter // _split_factor
+                _global_inter = _src_inter * self._bvt_source.tp_degree
                 return load_bvt_pair8k_layer(
                     self._bvt_source,
                     layer=layer_idx,
@@ -1321,7 +1330,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
                     top_k=moe_cfg.num_experts_per_tok,
                     hidden_size=moe_cfg.expert_latent_dim,
                     local_intermediate_size=_local_inter,
-                    global_intermediate_size=_local_inter * self.shard.world_size,
+                    global_intermediate_size=_global_inter,
                     default_swiglu_limit=float(self.config.squared_relu_tanh_clamp_scale or 16.0),
                 )
         moe_cfg = self.config.moe

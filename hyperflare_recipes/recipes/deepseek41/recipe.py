@@ -89,6 +89,8 @@ class DeepSeek41Checkpoint(Checkpoint):
     exl3_draft_replicated_bytes: int = 0
     exl3_estimate: Any | None = None
     bvt_tp_degree: int | None = None
+    bvt_supported_world_sizes: tuple[int, ...] | None = None
+    bvt_rank_bytes_by_world: tuple[tuple[int, int], ...] | None = None
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
@@ -509,7 +511,11 @@ class DeepSeek41Parameters(RecipeParameters):
                             sizes = tuple(viable)
         bvt_tp = getattr(context.checkpoint, "bvt_tp_degree", None)
         if bvt_tp is not None:
-            sizes = tuple(size for size in sizes if size == int(bvt_tp))
+            bvt_worlds = getattr(context.checkpoint, "bvt_supported_world_sizes", None)
+            if bvt_worlds is not None:
+                sizes = tuple(size for size in sizes if size in bvt_worlds)
+            else:
+                sizes = tuple(size for size in sizes if size == int(bvt_tp))
         elif not self.tiered_moe_offload.enabled:
             if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
@@ -852,6 +858,23 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
+        bvt_rank_table = getattr(context.checkpoint, "bvt_rank_bytes_by_world", None)
+        bvt_total_sidecar = _trellismx_sidecar_bytes(context.checkpoint)
+        if (
+            bvt_rank_table is not None
+            and bvt_total_sidecar is not None
+            and context.world_size is not None
+            and not self.tiered_moe_offload.enabled
+        ):
+            bvt_by_ws = dict(bvt_rank_table)
+            ws_rank_bytes = bvt_by_ws.get(int(context.world_size))
+            if ws_rank_bytes is not None:
+                # Base weight planner divides total sidecar bytes by world_size; add back
+                # replicated per-rank bytes (w2_row_scales, offsets/rates, LUT) when splitting.
+                weights_bytes = max(
+                    0,
+                    weights_bytes - (bvt_total_sidecar // context.world_size) + ws_rank_bytes,
+                )
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
@@ -1032,6 +1055,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
         policy=policy,
         bvt_tp_degree=getattr(plan.checkpoint, "bvt_tp_degree", None),
+        bvt_supported_world_sizes=getattr(plan.checkpoint, "bvt_supported_world_sizes", None),
         **extra_config,
     )
     if plan.world_size == 1:
@@ -1098,9 +1122,18 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
             ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
             plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),
         )
+        supported_bvt_worlds = tuple(
+            ws for ws in (1, 2, 3, 4, 6, 8) if bvt_src.supports_world_size(ws)
+        )
+        bvt_rank_bytes_by_world = tuple(
+            (ws, estimate_bvt_rank_bytes(bvt_src, rank=0, world_size=ws))
+            for ws in supported_bvt_worlds
+        )
         return DeepSeek41Checkpoint(
             **base_fields,
             bvt_tp_degree=int(bvt_src.tp_degree),
+            bvt_supported_world_sizes=supported_bvt_worlds,
+            bvt_rank_bytes_by_world=bvt_rank_bytes_by_world,
             trellismx_sidecar_bytes=int(bvt_total_bytes),
         )
     from .trellismx import resolve_trellismx_source

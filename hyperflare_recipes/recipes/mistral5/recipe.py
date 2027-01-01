@@ -669,6 +669,14 @@ class Mistral5Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        snap = getattr(context, "snapshot", None)
+        bvt_src = None
+        if snap is not None:
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+            bvt_src = detect_bvt_checkpoint(snap)
+        if bvt_src is not None:
+            return tuple(size for size in sizes if bvt_src.supports_world_size(size))
         if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
             is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
             if not is_sm103:
@@ -768,7 +776,9 @@ class Mistral5Parameters(RecipeParameters):
             if bvt_src is not None:
                 is_fl = _is_flash_checkpoint(context.checkpoint)
                 native_exp = _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES if is_fl else _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES
-                bvt_rank_bytes = estimate_bvt_rank_bytes(bvt_src, rank=0)
+                bvt_rank_bytes = estimate_bvt_rank_bytes(
+                    bvt_src, rank=0, world_size=context.world_size
+                )
                 weights_bytes = max(0, weights_bytes - native_exp // context.world_size + bvt_rank_bytes)
                 params_f = Path(snap) / "params.json"
                 if is_fl and params_f.is_file():
