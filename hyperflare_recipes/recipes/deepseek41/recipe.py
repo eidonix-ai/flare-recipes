@@ -1357,7 +1357,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
         from .config import TEXT_GEOMETRY
 
-        bvt_expected_ranks = (0,) if (ranks is not None and len(set(ranks.hosts)) > 1) else None
+        bvt_expected_ranks = (
+            (0,)
+            if (
+                ranks is not None
+                and len(set(ranks.hosts)) > 1
+                and not plan.parameters.tiered_moe_offload.enabled
+            )
+            else None
+        )
         bvt_src = detect_bvt_checkpoint(
             snapshot,
             expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),

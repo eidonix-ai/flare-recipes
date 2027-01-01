@@ -3477,7 +3477,6 @@ def _prepare_rank_impl(
     bvt_source = None
     is_bvt = config.bvt_tp_degree is not None or bvt_manifest_sha256 is not None
     tmx_source = None
-    bvt_source = None
     dfly_identity = None
     offload_params = config.tiered_moe_offload
 
