@@ -305,17 +305,8 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
     rt_pub_memop.uses_memop_sync = True
     assert _collective_reserve_sms(rt_pub_memop) == 0
 
-    # PreparedAllReduce.fused_add_rms_norm requires matching keyword signature on all_reduce_fused_add_rms_norm.
+    # PreparedAllReduce.fused_add_rms_norm requires matching canonical comm.pcie signature.
     class _MismatchedFusedDma:
-        group = object()
-
-        def supports_fused_add_rms_norm(self, inp):
-            return True
-
-        def all_reduce_fused_add_rms_norm(self, inp, residual, weight, eps, *, out=None):
-            return out
-
-    class _ValidFusedDma:
         group = object()
 
         def supports_fused_add_rms_norm(self, inp):
@@ -334,6 +325,26 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
             round_before_weight=True,
         ):
             return res_out, norm_out
+
+    class _ValidFusedDma:
+        group = object()
+
+        def supports_fused_add_rms_norm(self, inp):
+            return True
+
+        def all_reduce_fused_add_rms_norm(
+            self,
+            inp,
+            residual,
+            weight,
+            epsilon=1e-6,
+            *,
+            plan,
+            out=None,
+            residual_out=None,
+            round_before_weight=False,
+        ):
+            return out, residual_out
 
     monkeypatch.setattr(collectives, "declare", lambda *a, **k: None)
     monkeypatch.setattr(pcie, "dma_query_from_metadata", lambda rt, **k: object())
@@ -360,6 +371,59 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
         src, dst, runtime=_ValidFusedDma(), session=object(), coordinator=None, name="ar_ok"
     )
     assert ar_valid.fused_add_rms_norm is True
+
+    # Verify _start_all_reduce_add_rms_norm dispatches with canonical (out=norm_out, residual_out=res_out).
+    captured: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class _RecordingRuntime:
+        def all_reduce_fused_add_rms_norm(
+            self,
+            inp,
+            residual,
+            weight,
+            epsilon=1e-6,
+            *,
+            plan,
+            out=None,
+            residual_out=None,
+            round_before_weight=False,
+        ):
+            captured.append(
+                (
+                    (inp, residual, weight, epsilon),
+                    {
+                        "plan": plan,
+                        "out": out,
+                        "residual_out": residual_out,
+                        "round_before_weight": round_before_weight,
+                    },
+                )
+            )
+            return out, residual_out
+
+    fake_plan = object()
+    fake_owner = SimpleNamespace(runtime=_RecordingRuntime(), plan=fake_plan)
+    monkeypatch.setattr(
+        collectives,
+        "_launch_auxiliary",
+        lambda send, out_buf, handle, stream, fn: fn(fake_owner, send, out_buf),
+    )
+    res_in = torch.zeros_like(src)
+    weight_in = torch.ones((64,), dtype=torch.bfloat16)
+    res_out_buf = torch.zeros_like(src)
+    norm_out_buf = torch.zeros_like(src)
+    collectives._start_all_reduce_add_rms_norm(
+        src, res_in, weight_in, res_out_buf, norm_out_buf, [], 1e-5, True, 0, 0
+    )
+    assert len(captured) == 1
+    pos_args, kw_args = captured[0]
+    assert pos_args == (src, res_in, weight_in, 1e-5)
+    assert kw_args == {
+        "plan": fake_plan,
+        "out": norm_out_buf,
+        "residual_out": res_out_buf,
+        "round_before_weight": True,
+    }
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -831,7 +895,7 @@ def test_prepared_glm54_stack_forwards_collective_reserve_sms(monkeypatch) -> No
 
     class _FakeDma:
         def __init__(self, use_memop: bool):
-            self._use_memop_sync = use_memop
+            self.uses_memop_sync = use_memop
 
     monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDma)
 

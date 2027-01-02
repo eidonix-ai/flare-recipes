@@ -681,10 +681,10 @@ def _start_all_reduce_add_rms_norm(
             send,
             residual,
             weight,
-            eps=float(eps),
+            float(eps),
             plan=owner.plan,
-            res_out=res_out,
-            norm_out=norm_out,
+            out=norm_out,
+            residual_out=res_out,
             round_before_weight=bool(round_before_weight),
         ),
     )
@@ -1062,10 +1062,10 @@ class PreparedAllReduce:
             self.fused_add_rms_norm = bool(
                 callable(supports_fn)
                 and callable(fused_fn)
-                and _accepts_keyword(fused_fn, "eps")
+                and _accepts_keyword(fused_fn, "epsilon")
                 and _accepts_keyword(fused_fn, "plan")
-                and _accepts_keyword(fused_fn, "res_out")
-                and _accepts_keyword(fused_fn, "norm_out")
+                and _accepts_keyword(fused_fn, "out")
+                and _accepts_keyword(fused_fn, "residual_out")
                 and _accepts_keyword(fused_fn, "round_before_weight")
                 and supports_fn(source)
             )
