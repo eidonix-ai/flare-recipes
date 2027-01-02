@@ -238,6 +238,7 @@ jobs:
             tests/components/test_ergo_qk_norm_rope_ptx.py \
             tests/components/test_ergo_residual_norm_evict_first.py \
             tests/components/test_multi_ordinal_triton_scope.py \
+            tests/components/test_ergo_window_stage.py \
             tests/components/test_inkling2_router_vec_residual_sm121.py \
             tests/components/test_qsa_output_gate.py \
             tests/components/test_hyperconnection_tuning_contracts.py \
@@ -354,6 +355,7 @@ jobs:
             tests/recipes/test_glm54_swa_ring_cuda.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_rebuild.py \
+            tests/recipes/test_deepseek41_indexer_query_overlap.py \
             tests/recipes/test_deepseek41_expert_overlap.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
@@ -409,6 +411,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_kimi31_draft_kv_dtype.py \
+            tests/recipes/test_kimi31_dflash_stage_window.py \
             tests/recipes/test_kimi31_dspark_dcp.py \
             tests/recipes/test_draft_and_mimo_weights_batch.py \
             tests/recipes/test_kimi_dspark_weights_batch.py

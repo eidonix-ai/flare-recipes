@@ -5,9 +5,22 @@
     2-GPU SM120 `flare run` qualification pass against
     `local-inference-lab/flashinfer#1006`).
 
+[ ] Qualify fused `stage_latent_window` in `hyperflare_recipes/recipes/kimi31/dflash.py`
+    (`_stage_latent_window_kernel`) on discrete SM120 and SM103 GPUs and
+    through Layer-3 Kimi K3.1 + DFlash-2 exported-core `ignition export` and
+    `flare run` serving. Single-GPU GB10 (SM121) CUDA bit-exact parity,
+    `torch.compile(fullgraph=True)` + `CUDAGraph` replay, and cold-L2 ABBA
+    microbenchmarks (`B=1, 4, 16`: `11.2x`, `20.3x`, `27.5x` speedup over
+    eager PyTorch staging) are verified; Layer-3 checkpoint-backed export and
+    serving and SM120/SM103 hardware runs were not executed due to absence of
+    local Kimi K3.1 + DFlash-2 checkpoints and SM120/SM103 hardware. Close once
+    SM120/SM103 parity and Layer-3 Kimi K3.1 DFlash-2 exported-core serving
+    pass.
+
 [ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
     multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
-    and SM121/SM103 GPUs (single-GPU SM120 TP1 export and live `flare run`
+    `--native-dense-activations` exported-core serving, and SM121/SM103 GPUs
+    (single-GPU SM120 TP1 BF16 and `--online-mxfp8` exports and live `flare run`
     serving pass for both checkpoints with FP8 KV).
 
 [ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) with Layer-3
@@ -1705,3 +1718,15 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
     serving parity for both default W4A16 and `--force-moe-decode-a16`, and
     SM103 default W4A16 verification pass.
+
+[ ] Qualify `hyperflare_recipes/components/ergo_window_stage.py`
+    (`stage_local_kv_verify`, `stage_paged_tail_kv`, and
+    `commit_local_kv_batched`) on target SM103 (GB300) hardware across all
+    three `ergo_parallax` call sites (`attention.py:343`, `dspark.py:296`,
+    `decoder.py:383`), Layer-3 `ignition export` + live `flare run CORE`,
+    multi-GPU physical `cuda:1` dispatch, and paired end-to-end cold-L2
+    `evict_first` A/B/B/A timings, and record the cross-model inspection
+    outcome for equivalent PyTorch `stage_paged_tail` helpers
+    (`recipes/ergo/dspark.py`, `recipes/inkling2/dspark_state.py`,
+    `components/dflash.py`). Close once SM103 exported-core serving parity
+    and paired timing measurements pass and are recorded.
