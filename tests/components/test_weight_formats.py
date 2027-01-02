@@ -371,3 +371,20 @@ def test_load_linear_group_forwards_nvfp4_row_alignment(tmp_path, monkeypatch):
     assert packed.kwargs["activation_global_scale"] is None
     assert torch.equal(packed.values[:10], torch.ones((10, 64), dtype=torch.uint8))
     assert torch.equal(packed.values[10:], torch.zeros((6, 64), dtype=torch.uint8))
+
+
+def test_direct_weight_loader_bvt_quantization_permits_plain_vision_and_rejects_unannotated_quantized(tmp_path):
+    import torch
+
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "bvt"}}))
+    loader = DirectWeightLoader(SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path), "cpu")
+    loader._sources = {
+        "model.visual.blocks.0.attn.proj.weight": SimpleNamespace(dtype=torch.bfloat16, ndim=2),
+        "model.visual.blocks.0.attn.proj.bias": SimpleNamespace(dtype=torch.bfloat16, ndim=1),
+        "model.language_model.layers.0.self_attn.q_proj.weight": SimpleNamespace(dtype=torch.float8_e4m3fn, ndim=2),
+        "model.language_model.layers.0.self_attn.q_proj.weight_scale_inv": SimpleNamespace(dtype=torch.uint8, ndim=2),
+    }
+    assert loader.quantization == {}
+    assert loader.linear_format("model.visual.blocks.0.attn.proj") == "bfloat16"
+    with pytest.raises(ValueError, match="missing quantized_layers declaration for non-plain weight storage"):
+        loader.linear_format("model.language_model.layers.0.self_attn.q_proj")
