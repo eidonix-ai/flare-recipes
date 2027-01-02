@@ -2125,7 +2125,7 @@ def load_bvt_pair8k_layer(
         persisted_by_id.clear()
         staged_persistent_refs.clear()
         staged_tensors.clear()
-        del old_t, kept_transient_refs, persisted_by_id, staged_persistent_refs, staged_tensors
+        del old_t, kept_transient_refs, persisted_by_id
         gc.collect()
 
     if not is_remote_shard:
