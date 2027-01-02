@@ -648,14 +648,18 @@ class Glm54WeightLoader(DirectWeightLoader):
             "q_a_layernorm.weight": self.load_tensor(f"{prefix}.q_a_layernorm.weight"),
             "kv_a_layernorm.weight": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
         }
-        # Keep native MXFP8 kv_b_proj when b12x.gemm.bmm supports both absorbed shapes;
-        # otherwise require BF16 [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
+        # Keep native MXFP8 kv_b_proj on SM103 (where BatchedQuantizedProjection
+        # expands once to BF16) or when b12x.gemm.can_implement_bmm supports both
+        # absorbed shapes across decode and prefill slice widths; otherwise require
+        # BF16 [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
         kv_b_prefix = f"{prefix}.kv_b_proj"
         kv_b_kept_mxfp8 = False
         if self.linear_format(kv_b_prefix) == "mxfp8":
             from b12x import gemm as _b12x_gemm
+            from hyperflare_recipes.components import sm103
             from hyperflare_recipes.components.linear import _BMM_ROWS
 
+            can_impl = getattr(_b12x_gemm, "can_implement_bmm", None)
             bmm_spec = {
                 "a_dtype": "bfloat16",
                 "b_dtype": "float8_e4m3fn",
@@ -664,26 +668,29 @@ class Glm54WeightLoader(DirectWeightLoader):
                 "sf_vec_size": 32,
                 "device": self.device,
             }
-            if all(
-                _b12x_gemm.can_implement_bmm(
-                    batch=local_heads,
-                    max_m=probe_m,
-                    k=text.qk_nope_head_dim,
-                    n=text.kv_lora_rank,
-                    b_major="n",
-                    sf_axis="n",
-                    **bmm_spec,
+            if sm103.is_sm103(self.device) or (
+                callable(can_impl)
+                and all(
+                    can_impl(
+                        batch=local_heads,
+                        max_m=probe_m,
+                        k=text.qk_nope_head_dim,
+                        n=text.kv_lora_rank,
+                        b_major="n",
+                        sf_axis="n",
+                        **bmm_spec,
+                    )
+                    and can_impl(
+                        batch=local_heads,
+                        max_m=probe_m,
+                        k=text.kv_lora_rank,
+                        n=text.v_head_dim,
+                        b_major="k",
+                        sf_axis="k",
+                        **bmm_spec,
+                    )
+                    for probe_m in (1, _BMM_ROWS)
                 )
-                and _b12x_gemm.can_implement_bmm(
-                    batch=local_heads,
-                    max_m=probe_m,
-                    k=text.kv_lora_rank,
-                    n=text.v_head_dim,
-                    b_major="k",
-                    sf_axis="k",
-                    **bmm_spec,
-                )
-                for probe_m in (1, _BMM_ROWS)
             ):
                 result["kv_b_proj"] = self.load_linear_group(
                     (kv_b_prefix,),

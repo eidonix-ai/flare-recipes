@@ -98,6 +98,19 @@ def _glm54_add_rms_norm_op(
         raise ValueError(
             f"glm54_add_rms_norm requires a 1D weight of length {n}, got {tuple(weight.shape)}"
         )
+    tensors = (residual, delta, weight, res_out, norm_out)
+    if any(t.device != residual.device for t in tensors[1:]):
+        raise ValueError(
+            f"glm54_add_rms_norm requires all tensors on the same device ({residual.device})"
+        )
+    if any(t.dtype != torch.bfloat16 for t in tensors):
+        raise ValueError(
+            "glm54_add_rms_norm requires bfloat16 tensors, got "
+            f"residual={residual.dtype}, delta={delta.dtype}, weight={weight.dtype}, "
+            f"res_out={res_out.dtype}, norm_out={norm_out.dtype}"
+        )
+    if any(not t.is_contiguous() for t in tensors):
+        raise ValueError("glm54_add_rms_norm requires contiguous tensors")
     if rows == 0:
         return
     if not residual.is_cuda:

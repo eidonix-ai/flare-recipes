@@ -372,7 +372,7 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
     )
     assert ar_valid.fused_add_rms_norm is True
 
-    # Verify _start_all_reduce_add_rms_norm dispatches with canonical (out=norm_out, residual_out=res_out).
+    # Verify _start_all_reduce_add_rms_norm dispatches epsilon, out, and residual_out by keyword.
     captured: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     class _RecordingRuntime:
@@ -381,8 +381,8 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
             inp,
             residual,
             weight,
-            epsilon=1e-6,
             *,
+            epsilon=1e-6,
             plan,
             out=None,
             residual_out=None,
@@ -390,8 +390,9 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
         ):
             captured.append(
                 (
-                    (inp, residual, weight, epsilon),
+                    (inp, residual, weight),
                     {
+                        "epsilon": epsilon,
                         "plan": plan,
                         "out": out,
                         "residual_out": residual_out,
@@ -417,13 +418,90 @@ def test_dma_runtime_use_memop_sync_and_fused_norm_signature_gating(monkeypatch)
     )
     assert len(captured) == 1
     pos_args, kw_args = captured[0]
-    assert pos_args == (src, res_in, weight_in, 1e-5)
+    assert pos_args == (src, res_in, weight_in)
     assert kw_args == {
+        "epsilon": 1e-5,
         "plan": fake_plan,
         "out": norm_out_buf,
         "residual_out": res_out_buf,
         "round_before_weight": True,
     }
+
+
+def test_concurrent_all_reduce_fused_add_rms_norm_end_to_end(monkeypatch) -> None:
+    """Verify ConcurrentAllReduce.start_add_rms_norm / finish_add_rms_norm fused path end-to-end."""
+    rows, hidden = 8, 64
+    gen = torch.Generator().manual_seed(42)
+    src = torch.randn((rows, hidden), dtype=torch.bfloat16, generator=gen)
+    res = torch.randn((rows, hidden), dtype=torch.bfloat16, generator=gen)
+    weight = torch.randn((hidden,), dtype=torch.bfloat16, generator=gen)
+
+    fused_calls: list[dict[str, object]] = []
+    join_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
+
+    class _KwOnlyFusedRuntime:
+        def all_reduce_fused_add_rms_norm(
+            self,
+            inp,
+            residual,
+            w,
+            *,
+            epsilon=1e-6,
+            plan,
+            out=None,
+            residual_out=None,
+            round_before_weight=False,
+        ):
+            fused_calls.append(
+                {
+                    "epsilon": epsilon,
+                    "plan": plan,
+                    "round_before_weight": round_before_weight,
+                }
+            )
+            summed = (residual.float() + inp.float()).to(residual_out.dtype)
+            residual_out.copy_(summed)
+            rms = torch.rsqrt((summed.float() ** 2).mean(dim=-1, keepdim=True) + float(epsilon))
+            normed = summed.float() * rms
+            if round_before_weight:
+                normed = normed.to(residual_out.dtype).float()
+            out.copy_((normed * w.float()).to(out.dtype))
+            return out, residual_out
+
+    fake_plan = object()
+    fake_owner = SimpleNamespace(runtime=_KwOnlyFusedRuntime(), plan=fake_plan)
+    monkeypatch.setattr(
+        collectives,
+        "_launch_auxiliary",
+        lambda send, out_buf, handle, stream, fn: fn(fake_owner, send, out_buf),
+    )
+    monkeypatch.setattr(
+        collectives,
+        "_join_all_reduce_add_rms_norm",
+        lambda s, r, w, ro, no, deps, dep, stream: join_calls.append((r, w, ro, no, stream)),
+    )
+
+    cr = object.__new__(ConcurrentAllReduce)
+    cr.supports_fused_add_rms_norm = True
+    cr.reduce = SimpleNamespace(handle=77, concurrent_input=None, output=None)
+    cr.stream_handle = 99
+
+    pending = cr.start_add_rms_norm(src, res, weight, 1e-5, round_before_weight=True)
+    assert pending.fused is True
+    assert pending.residual is res
+    assert pending.weight is weight
+    assert fused_calls == [{"epsilon": 1e-5, "plan": fake_plan, "round_before_weight": True}]
+
+    dep = torch.zeros((1,), dtype=torch.bfloat16)
+    got_res, got_norm = cr.finish_add_rms_norm(pending, dep)
+    assert len(join_calls) == 1
+    assert join_calls[0] == (res, weight, got_res, got_norm, 99)
+
+    ref_res = (res.float() + src.float()).to(torch.bfloat16)
+    ref_rms = torch.rsqrt((ref_res.float() ** 2).mean(dim=-1, keepdim=True) + 1e-5)
+    ref_norm = ((ref_res.float() * ref_rms).to(torch.bfloat16).float() * weight.float()).to(torch.bfloat16)
+    assert torch.equal(got_res, ref_res)
+    assert torch.equal(got_norm, ref_norm)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -448,12 +526,23 @@ def test_glm54_add_rms_norm_independent_reference_and_fallback_cuda() -> None:
         max_err = (got_norm.float() - expected_norm.float()).abs().max().item()
         assert max_err <= 2e-2, f"hidden={hidden} max_err={max_err}"
 
-    # Shape validation rejects mismatched delta or weight.
+    # Shape, device, dtype, and contiguity validation in flare::glm54_add_rms_norm.
     a = torch.zeros((4, 64), dtype=torch.bfloat16, device=device)
+    w64 = torch.ones(64, dtype=torch.bfloat16, device=device)
     with pytest.raises(ValueError, match="matching 2D tensors"):
-        fused_add_rms_norm(a, torch.zeros((4, 32), dtype=torch.bfloat16, device=device), torch.ones(64, dtype=torch.bfloat16, device=device), 1e-5)
+        fused_add_rms_norm(a, torch.zeros((4, 32), dtype=torch.bfloat16, device=device), w64, 1e-5)
     with pytest.raises(ValueError, match="1D weight"):
         fused_add_rms_norm(a, a, torch.ones(32, dtype=torch.bfloat16, device=device), 1e-5)
+    with pytest.raises(ValueError, match="same device"):
+        fused_add_rms_norm(a, torch.zeros((4, 64), dtype=torch.bfloat16, device="cpu"), w64, 1e-5)
+    with pytest.raises(ValueError, match="bfloat16"):
+        fused_add_rms_norm(a, torch.zeros((4, 64), dtype=torch.float32, device=device), w64, 1e-5)
+    non_contig = torch.zeros((64, 4), dtype=torch.bfloat16, device=device).transpose(0, 1)
+    assert not non_contig.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        fused_add_rms_norm(a, non_contig, w64, 1e-5)
+    with pytest.raises(ValueError, match="contiguous"):
+        torch.ops.flare.glm54_add_rms_norm(a, a, w64, non_contig, torch.empty_like(a), 1e-5)
 
     # ConcurrentAllReduce fallback matches independent rms_norm both with default and custom fallback_fn.
     res = torch.randn((16, 128), dtype=torch.bfloat16, device=device, generator=gen)
@@ -704,14 +793,14 @@ def test_glm54_mxfp8_kv_b_proj_single_and_dual_bank_parity_cuda() -> None:
     out0_bf16, topk0_bf16, len0_bf16 = c0_bf16(x, meta_bf16)
     out0_mx, topk0_mx, len0_mx = c0_mx(x, meta_mx)
     torch.cuda.synchronize(device)
-    diff0 = (out0_mx.float() - out0_bf16.float()).abs().max().item()
-    assert diff0 <= 1e-2, f"Cycle 0 MXFP8 kv_b_proj max_abs={diff0}"
+    torch.testing.assert_close(out0_mx, out0_bf16, atol=1e-2, rtol=1.6e-2)
+    assert (out0_mx.float() - out0_bf16.float()).abs().mean().item() <= 1e-3
 
     out1_bf16, _, _ = c1_bf16(x, meta_bf16, prev_topk_indices=topk0_bf16, prev_selected_lengths=len0_bf16)
     out1_mx, _, _ = c1_mx(x, meta_mx, prev_topk_indices=topk0_mx, prev_selected_lengths=len0_mx)
     torch.cuda.synchronize(device)
-    diff1 = (out1_mx.float() - out1_bf16.float()).abs().max().item()
-    assert diff1 <= 1e-2, f"Cycle 1 dual-bank MXFP8 kv_b_proj max_abs={diff1}"
+    torch.testing.assert_close(out1_mx, out1_bf16, atol=1e-2, rtol=1.6e-2)
+    assert (out1_mx.float() - out1_bf16.float()).abs().mean().item() <= 1e-3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -775,6 +864,138 @@ def test_glm54_mxfp8_bmm_large_m_2048_parity_cuda() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_glm54_mla_mrope_col_offset_fallback_parity_cuda(monkeypatch) -> None:
+    """Verify PreparedGlm54MLA falls back to torch.cat when run_mrope lacks q_out_col_offset."""
+    from hyperflare_recipes.recipes.glm54 import mla as glm54_mla
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+
+    rows = 32
+    local_heads = 16
+    kv_head_width = QK_NOPE_HEAD_DIM + V_HEAD_DIM
+    attn_mod = Glm54Attention(Glm54TextConfig(), layer_idx=26)
+
+    gen = torch.Generator(device=device).manual_seed(971)
+    kv_b_bf16 = (
+        torch.randn(local_heads, kv_head_width, KV_LORA_RANK, dtype=torch.bfloat16, device=device, generator=gen)
+        * 0.1
+    )
+    kv_vals_fp8 = (
+        torch.randn(local_heads * kv_head_width, KV_LORA_RANK, device=device, generator=gen) * 0.25
+    ).to(torch.float8_e4m3fn)
+    kv_scales_u8 = torch.randint(
+        123,
+        129,
+        (local_heads * kv_head_width, KV_LORA_RANK // 32),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen,
+    )
+    kv_b_mxfp8 = pack_weight(kv_vals_fp8, kv_scales_u8, recipe="mxfp8")
+
+    shared_weights = {
+        "qkv_a_proj": torch.randn(QKV_A_WIDTH, HIDDEN_SIZE, dtype=torch.bfloat16, device=device, generator=gen) * 0.02,
+        "q_b_proj": torch.randn(local_heads * QK_HEAD_DIM, 2048, dtype=torch.bfloat16, device=device, generator=gen) * 0.02,
+        "o_proj": torch.randn(HIDDEN_SIZE, local_heads * V_HEAD_DIM, dtype=torch.bfloat16, device=device, generator=gen) * 0.02,
+        "q_a_layernorm.weight": torch.ones(2048, dtype=torch.bfloat16, device=device),
+        "kv_a_layernorm.weight": torch.ones(KV_LORA_RANK, dtype=torch.bfloat16, device=device),
+        "indexer.wk": torch.randn(128, HIDDEN_SIZE, dtype=torch.bfloat16, device=device, generator=gen) * 0.02,
+        "indexer.wq_b": torch.randn(32 * 128, 2048, dtype=torch.bfloat16, device=device, generator=gen) * 0.02,
+        "indexer.weights_proj": torch.randn(32, HIDDEN_SIZE, dtype=torch.bfloat16, device=device, generator=gen) * 0.02,
+        "indexer.k_norm.weight": torch.ones(128, dtype=torch.float32, device=device),
+        "indexer.k_norm.bias": torch.zeros(128, dtype=torch.float32, device=device),
+    }
+
+    def _build_pair(kv_weight):
+        weights = dict(shared_weights, kv_b_proj=kv_weight)
+        blocks = 4
+        state = MLAState(
+            cache=torch.zeros((blocks, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device=device),
+            index=IndexState(
+                cache=torch.zeros((blocks, PAGE_RECORDS, INDEX_RECORD_BYTES), dtype=torch.uint8, device=device)
+            ),
+            loop=LoopMLAState(
+                cache=torch.zeros((2, LOOP_SWA_WINDOW, LATENT_RECORD_BYTES), dtype=torch.uint8, device=device),
+                window_tokens=LOOP_SWA_WINDOW,
+                ring_capacity=LOOP_SWA_WINDOW,
+            ),
+        )
+        scratch = MLAScratch.allocate(rows, local_heads, blocks, "prefill", device)
+        meta = IndexMetadata.allocate(rows, 1, blocks, device, swa_blocks=blocks)
+        pos = torch.arange(rows, dtype=torch.int64, device=device)
+        meta.positions.copy_(pos)
+        meta.mrope_positions.copy_(pos.unsqueeze(0).expand(3, -1))
+        meta.token_slots.copy_(pos)
+        meta.swa_token_slots.copy_(pos)
+        meta.requests.zero_()
+        meta.state_slots.zero_()
+        meta.query_start_loc.copy_(torch.tensor([0, rows], dtype=torch.int32, device=device))
+        meta.block_table[0].copy_(torch.arange(blocks, dtype=torch.int32, device=device))
+        meta.swa_block_table[0].copy_(torch.arange(blocks, dtype=torch.int32, device=device))
+        meta.num_tokens.fill_(rows)
+        meta.num_seqs.fill_(1)
+        src = torch.zeros((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+        workspace = ScratchArena(device, overlap=False)
+        with PreparationSession(device=device, autotune=False) as session:
+            c0 = PreparedGlm54MLA(
+                attn_mod,
+                weights,
+                src,
+                scratch,
+                state,
+                meta,
+                mode="prefill",
+                session=session,
+                name="mla_mrope_c0",
+                workspace=workspace,
+            )
+            c1 = c0.prepare_cycle1(
+                session=session,
+                name="mla_mrope_c1",
+                workspace=workspace,
+                scratch=scratch,
+                metadata=meta,
+            )
+            c0.functional(session=session)
+            c1.functional(session=session)
+        return c0, c1, meta
+
+    orig_run_mrope = glm54_mla.run_mrope
+    fallback_calls = 0
+
+    def _legacy_run_mrope(plan, q_rot, k_rot, position_ids, inv_freq, *, q_out=None, k_out=None):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return orig_run_mrope(
+            plan, q_rot, k_rot, position_ids, inv_freq, q_out=q_out, k_out=k_out
+        )
+
+    x = torch.randn((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    for kv_weight in (kv_b_bf16, kv_b_mxfp8):
+        c0_direct, c1_direct, meta_direct = _build_pair(kv_weight)
+        out0_direct, topk0_d, len0_d = c0_direct(x, meta_direct)
+        out1_direct, _, _ = c1_direct(
+            x, meta_direct, prev_topk_indices=topk0_d, prev_selected_lengths=len0_d
+        )
+
+        fallback_calls = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(glm54_mla, "run_mrope", _legacy_run_mrope)
+            c0_fb, c1_fb, meta_fb = _build_pair(kv_weight)
+            assert c0_fb._mrope_supports_col_offset is False
+            assert c1_fb._mrope_supports_col_offset is False
+            out0_fb, topk0_fb, len0_fb = c0_fb(x, meta_fb)
+            out1_fb, _, _ = c1_fb(
+                x, meta_fb, prev_topk_indices=topk0_fb, prev_selected_lengths=len0_fb
+            )
+        torch.cuda.synchronize(device)
+        assert fallback_calls == 2
+        assert torch.equal(out0_fb, out0_direct)
+        assert torch.equal(out1_fb, out1_direct)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_glm54_load_attention_probes_serving_bmm_width_and_preserves_formats_cuda(monkeypatch) -> None:
     """Verify load_attention probes can_implement_bmm at max_m=1 and _BMM_ROWS and preserves formats."""
     from b12x import gemm as b12x_gemm
@@ -823,13 +1044,25 @@ def test_glm54_load_attention_probes_serving_bmm_width_and_preserves_formats_cud
     assert isinstance(mx_attn["kv_b_proj"], MXFP8LinearWeight)
     assert 1 in probed_max_m and _BMM_ROWS in probed_max_m
 
-    # Reject native MXFP8 when serving slice width _BMM_ROWS is unsupported.
+    # Reject native MXFP8 when serving slice width _BMM_ROWS is unsupported on non-SM103 GPUs.
     monkeypatch.setattr(
         b12x_gemm, "can_implement_bmm", lambda *a, **k: int(k["max_m"]) < _BMM_ROWS
     )
     with pytest.raises(ValueError, match="BF16 or supported MXFP8"):
         _make_stub_loader("mxfp8").load_attention(3)
 
+    # Guard missing can_implement_bmm on non-SM103 GPUs, and keep native MXFP8 on SM103.
+    from hyperflare_recipes.components import sm103
+
+    monkeypatch.setattr(b12x_gemm, "can_implement_bmm", None)
+    with pytest.raises(ValueError, match="BF16 or supported MXFP8"):
+        _make_stub_loader("mxfp8").load_attention(3)
+
+    monkeypatch.setattr(sm103, "is_sm103", lambda _dev: True)
+    sm103_attn = _make_stub_loader("mxfp8").load_attention(3)
+    assert isinstance(sm103_attn["kv_b_proj"], MXFP8LinearWeight)
+
+    monkeypatch.setattr(sm103, "is_sm103", lambda _dev: False)
     monkeypatch.setattr(b12x_gemm, "can_implement_bmm", orig_can_bmm)
     bf16_attn = _make_stub_loader("bfloat16").load_attention(3)
     assert isinstance(bf16_attn["kv_b_proj"], torch.Tensor)

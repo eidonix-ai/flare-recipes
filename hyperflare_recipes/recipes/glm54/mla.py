@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 
 import torch
 from b12x.attention import sparse_mla
@@ -74,6 +75,14 @@ def _fake_bmm_into_absorbed(
     absorbed_query: torch.Tensor,
 ) -> None:
     pass
+
+
+def _run_mrope_supports_q_out_col_offset() -> bool:
+    """Return True when b12x run_mrope accepts q_out_col_offset for in-place Q-RoPE writes."""
+    try:
+        return "q_out_col_offset" in inspect.signature(run_mrope).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _output_width(weight) -> int:
@@ -521,6 +530,7 @@ class PreparedGlm54MLA:
             example_q_out=scratch.k_pe if cache_only else scratch.absorbed_query[:, :, KV_LORA_RANK:],
             example_k_out=None if cache_only else scratch.k_pe,
         )
+        self._mrope_supports_col_offset = _run_mrope_supports_q_out_col_offset()
 
         self.projections: dict[str, object] = {}
         qkv_a_weight = weights["qkv_a_proj"]
@@ -978,6 +988,7 @@ class PreparedGlm54MLA:
         view.kv_a_eps = self.kv_a_eps
         view.inv_freq = self.inv_freq
         view.mrope_plan = self.mrope_plan
+        view._mrope_supports_col_offset = self._mrope_supports_col_offset
         view.projections = self.projections
         view._kv_b_quantized = self._kv_b_quantized
         view.absorb_weights = self.absorb_weights
@@ -1257,34 +1268,52 @@ class PreparedGlm54MLA:
                 round_before_weight=True,
             )
             query = self.projections["q_b_proj"](query_residual).view(rows, self.heads, QK_HEAD_DIM)
-            # Write absorbed Q-NoPE and rotated Q-RoPE directly into one contiguous
-            # [rows, heads, 576] buffer to avoid a separate 151 MB torch.cat copy.
-            absorbed_query = torch.empty(
-                (rows, self.heads, ABSORBED_HEAD_DIM), dtype=torch.bfloat16, device=device
-            )
-            if self._kv_b_quantized:
-                self.query_absorption(
-                    query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
-                    output=absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
-                )
-                absorbed_query[:, :, KV_LORA_RANK:].zero_()
-            else:
-                _bmm_into_absorbed(
-                    query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
-                    self.query_absorption.weight,
-                    absorbed_query,
-                )
             k_pe = torch.zeros((rows, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device)
-            run_mrope(
-                self.mrope_plan,
-                query[:, :, QK_NOPE_HEAD_DIM:],
-                projected[:, Q_LORA_RANK + KV_LORA_RANK :],
-                pos_ids,
-                self.inv_freq,
-                q_out=absorbed_query,
-                k_out=k_pe,
-                q_out_col_offset=KV_LORA_RANK,
-            )
+            if self._mrope_supports_col_offset:
+                # Write absorbed Q-NoPE and rotated Q-RoPE directly into one contiguous
+                # [rows, heads, 576] buffer to avoid a separate torch.cat materialization.
+                absorbed_query = torch.empty(
+                    (rows, self.heads, ABSORBED_HEAD_DIM), dtype=torch.bfloat16, device=device
+                )
+                if self._kv_b_quantized:
+                    self.query_absorption(
+                        query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
+                        output=absorbed_query[:, :, :KV_LORA_RANK].transpose(0, 1),
+                    )
+                    absorbed_query[:, :, KV_LORA_RANK:].zero_()
+                else:
+                    _bmm_into_absorbed(
+                        query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous(),
+                        self.query_absorption.weight,
+                        absorbed_query,
+                    )
+                run_mrope(
+                    self.mrope_plan,
+                    query[:, :, QK_NOPE_HEAD_DIM:],
+                    projected[:, Q_LORA_RANK + KV_LORA_RANK :],
+                    pos_ids,
+                    self.inv_freq,
+                    q_out=absorbed_query,
+                    k_out=k_pe,
+                    q_out_col_offset=KV_LORA_RANK,
+                )
+            else:
+                q_absorbed_nope = self.query_absorption(
+                    query[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1).contiguous()
+                ).transpose(0, 1)
+                q_rope = torch.zeros(
+                    (rows, self.heads, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device
+                )
+                run_mrope(
+                    self.mrope_plan,
+                    query[:, :, QK_NOPE_HEAD_DIM:],
+                    projected[:, Q_LORA_RANK + KV_LORA_RANK :],
+                    pos_ids,
+                    self.inv_freq,
+                    q_out=q_rope,
+                    k_out=k_pe,
+                )
+                absorbed_query = torch.cat((q_absorbed_nope, q_rope), dim=-1)
 
             resolved_extra_cache = self.extra_cache if extra_cache is None else extra_cache
             if self.dual_bank:

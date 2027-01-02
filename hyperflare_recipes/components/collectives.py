@@ -681,7 +681,7 @@ def _start_all_reduce_add_rms_norm(
             send,
             residual,
             weight,
-            float(eps),
+            epsilon=float(eps),
             plan=owner.plan,
             out=norm_out,
             residual_out=res_out,
