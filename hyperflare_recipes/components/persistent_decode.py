@@ -117,7 +117,7 @@ _BVT_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
 
 
 def _b12x_bvt_decode_exports():
-    """Return optional single-launch BVT megakernel exports from ``b12x.decode``, or None."""
+    """Return optional single-launch BVT decode kernel exports from ``b12x.decode``, or None."""
     compile_fn = getattr(_b12x_decode, "compile_bvt_decode_layer", None)
     init_fn = getattr(_b12x_decode, "init_bvt_decode_scratch", None)
     if not callable(compile_fn) or not callable(init_fn):
@@ -127,6 +127,18 @@ def _b12x_bvt_decode_exports():
     if kernel_cls is None and not callable(layout_fn):
         return None
     return (kernel_cls, compile_fn, init_fn, layout_fn)
+
+
+def _require_bvt_decode_exports(requirement: str | None = None):
+    """Return single-launch BVT decode kernel exports or raise ``RuntimeError``."""
+    exports = _b12x_bvt_decode_exports()
+    if exports is None:
+        detail = (
+            requirement
+            or "b12x.decode.compile_bvt_decode_layer and b12x.decode.init_bvt_decode_scratch"
+        )
+        raise RuntimeError(f"backend='bvt' requires {detail}")
+    return exports
 
 
 def _extract_bvt_rate_ids(tensor: torch.Tensor) -> frozenset[int] | None:
@@ -1739,81 +1751,81 @@ def _compute_scratch_layout(
             num_banks=spec.num_banks,
         ).scratch_layout()
     if spec.backend == "bvt":
-        exports = _b12x_bvt_decode_exports()
-        if exports is not None:
-            kernel_cls, _compile_fn, _init_fn, layout_fn = exports
-            if kernel_cls is not None:
-                extra_bvt_kw = _bvt_extra_compile_kwargs(
-                    kernel_cls,
-                    w1_sign_xor_mode=spec.bvt_w1_sign_xor_mode or spec.bvt_sign_xor_mode,
-                    w2_sign_xor_mode=spec.bvt_w2_sign_xor_mode or spec.bvt_sign_xor_mode,
-                    allow_dual2_w1=spec.bvt_allow_dual2_w1,
-                    allow_dual2_w2=spec.bvt_allow_dual2_w2,
-                    allow_dual2_hi_w1=getattr(spec, "bvt_allow_dual2_hi_w1", False),
-                    allow_dual2_hi_w2=getattr(spec, "bvt_allow_dual2_hi_w2", False),
-                    has_w2_lut=spec.bvt_has_w2_lut,
-                )
-                return kernel_cls(
-                    hidden_size=spec.hidden_size,
-                    inter_local=spec.inter_local,
-                    experts=spec.experts,
-                    top_k=spec.top_k,
-                    local_groups=spec.local_groups,
-                    rank_dim=spec.rank_dim,
-                    group_width=spec.group_width,
-                    shared_inter=spec.shared_inter,
-                    world_size=spec.world_size,
-                    rank=0,
-                    max_tokens=eff_max_tokens,
-                    tile_layout=spec.bvt_tile_layout,
-                    sign_xor_mode=spec.bvt_sign_xor_mode,
-                    lut_entries=spec.bvt_lut_entries,
-                    apply_h128_in=spec.bvt_apply_h128_in,
-                    apply_h128_mid=spec.bvt_apply_h128_mid,
-                    rate_k_step=spec.bvt_rate_k_step,
-                    rate_s_bits=spec.bvt_rate_s_bits,
-                    rate_s_bits_packed=spec.bvt_rate_s_bits_packed,
-                    transport=spec.transport,
-                    mlp_transport=spec.mlp_transport,
-                    wire_mode=spec.wire_mode,
-                    has_attn_fn=has_attn_fn,
-                    run_ffn_fn=run_ffn_fn,
-                    fuse_inv_rope=spec.fuse_inv_rope,
-                    fn_is_bf16=spec.fn_is_bf16,
-                    norm_is_bf16=spec.norm_is_bf16,
-                    score_func=spec.score_func,
-                    renormalize=spec.renormalize,
-                    has_correction_bias=spec.has_correction_bias,
-                    has_image_bias=spec.has_image_bias,
-                    has_valid_tokens=spec.has_valid_tokens,
-                    bias_is_bf16=spec.bias_is_bf16,
-                    rms_eps=spec.rms_eps,
-                    hc_eps=spec.hc_eps,
-                    norm_eps=spec.norm_eps,
-                    sinkhorn_iters=spec.sinkhorn_iters,
-                    swiglu_limit=spec.swiglu_limit,
-                    num_banks=spec.num_banks,
-                    **extra_bvt_kw,
-                ).scratch_layout()
-            if callable(layout_fn):
-                return layout_fn(
-                    max_tokens=eff_max_tokens,
-                    hidden_size=spec.hidden_size,
-                    inter_local=spec.inter_local,
-                    experts=spec.experts,
-                    top_k=spec.top_k,
-                    local_groups=spec.local_groups,
-                    rank_dim=spec.rank_dim,
-                    group_width=spec.group_width,
-                    shared_inter=spec.shared_inter,
-                    world_size=spec.world_size,
-                    transport=spec.transport,
-                    mlp_transport=spec.mlp_transport,
-                    wire_mode=spec.wire_mode,
-                    has_attn_fn=has_attn_fn,
-                    run_ffn_fn=run_ffn_fn,
-                    num_banks=spec.num_banks,
-                )
+        kernel_cls, _compile_fn, _init_fn, layout_fn = _require_bvt_decode_exports(
+            "b12x.decode.BvtDecodeLayerKernel or compute_bvt_decode_scratch_layout"
+        )
+        if kernel_cls is not None:
+            extra_bvt_kw = _bvt_extra_compile_kwargs(
+                kernel_cls,
+                w1_sign_xor_mode=spec.bvt_w1_sign_xor_mode or spec.bvt_sign_xor_mode,
+                w2_sign_xor_mode=spec.bvt_w2_sign_xor_mode or spec.bvt_sign_xor_mode,
+                allow_dual2_w1=spec.bvt_allow_dual2_w1,
+                allow_dual2_w2=spec.bvt_allow_dual2_w2,
+                allow_dual2_hi_w1=getattr(spec, "bvt_allow_dual2_hi_w1", False),
+                allow_dual2_hi_w2=getattr(spec, "bvt_allow_dual2_hi_w2", False),
+                has_w2_lut=spec.bvt_has_w2_lut,
+            )
+            return kernel_cls(
+                hidden_size=spec.hidden_size,
+                inter_local=spec.inter_local,
+                experts=spec.experts,
+                top_k=spec.top_k,
+                local_groups=spec.local_groups,
+                rank_dim=spec.rank_dim,
+                group_width=spec.group_width,
+                shared_inter=spec.shared_inter,
+                world_size=spec.world_size,
+                rank=0,
+                max_tokens=eff_max_tokens,
+                tile_layout=spec.bvt_tile_layout,
+                sign_xor_mode=spec.bvt_sign_xor_mode,
+                lut_entries=spec.bvt_lut_entries,
+                apply_h128_in=spec.bvt_apply_h128_in,
+                apply_h128_mid=spec.bvt_apply_h128_mid,
+                rate_k_step=spec.bvt_rate_k_step,
+                rate_s_bits=spec.bvt_rate_s_bits,
+                rate_s_bits_packed=spec.bvt_rate_s_bits_packed,
+                transport=spec.transport,
+                mlp_transport=spec.mlp_transport,
+                wire_mode=spec.wire_mode,
+                has_attn_fn=has_attn_fn,
+                run_ffn_fn=run_ffn_fn,
+                fuse_inv_rope=spec.fuse_inv_rope,
+                fn_is_bf16=spec.fn_is_bf16,
+                norm_is_bf16=spec.norm_is_bf16,
+                score_func=spec.score_func,
+                renormalize=spec.renormalize,
+                has_correction_bias=spec.has_correction_bias,
+                has_image_bias=spec.has_image_bias,
+                has_valid_tokens=spec.has_valid_tokens,
+                bias_is_bf16=spec.bias_is_bf16,
+                rms_eps=spec.rms_eps,
+                hc_eps=spec.hc_eps,
+                norm_eps=spec.norm_eps,
+                sinkhorn_iters=spec.sinkhorn_iters,
+                swiglu_limit=spec.swiglu_limit,
+                num_banks=spec.num_banks,
+                **extra_bvt_kw,
+            ).scratch_layout()
+        if callable(layout_fn):
+            return layout_fn(
+                max_tokens=eff_max_tokens,
+                hidden_size=spec.hidden_size,
+                inter_local=spec.inter_local,
+                experts=spec.experts,
+                top_k=spec.top_k,
+                local_groups=spec.local_groups,
+                rank_dim=spec.rank_dim,
+                group_width=spec.group_width,
+                shared_inter=spec.shared_inter,
+                world_size=spec.world_size,
+                transport=spec.transport,
+                mlp_transport=spec.mlp_transport,
+                wire_mode=spec.wire_mode,
+                has_attn_fn=has_attn_fn,
+                run_ffn_fn=run_ffn_fn,
+                num_banks=spec.num_banks,
+            )
         raise RuntimeError(
             "backend='bvt' requires b12x.decode.BvtDecodeLayerKernel or "
             "compute_bvt_decode_scratch_layout"
@@ -1893,12 +1905,9 @@ def _init_persistent_scratch(backend: str, buf: torch.Tensor, layout) -> None:
     if backend == "trellismx_p8":
         init_trellismx_decode_scratch(buf, layout)
     elif backend == "bvt":
-        exports = _b12x_bvt_decode_exports()
-        if exports is None:
-            raise RuntimeError(
-                "backend='bvt' requires b12x.decode.init_bvt_decode_scratch"
-            )
-        _, _, init_bvt_fn, _ = exports
+        _, _, init_bvt_fn, _ = _require_bvt_decode_exports(
+            "b12x.decode.init_bvt_decode_scratch"
+        )
         init_bvt_fn(buf, layout)
     else:
         init_w4a8_decode_scratch(buf, layout)
@@ -2800,13 +2809,7 @@ class PreparedPersistentDecodeLayer:
                         p8_att.compile_jobs(self.max_tokens, _effective_p8_config(cfg))
                     )
             elif self.backend == "bvt":
-                exports = _b12x_bvt_decode_exports()
-                if exports is None:
-                    raise RuntimeError(
-                        "backend='bvt' requires b12x.decode.compile_bvt_decode_layer "
-                        "and b12x.decode.init_bvt_decode_scratch"
-                    )
-                _, compile_bvt_fn, _, _ = exports
+                _, compile_bvt_fn, _, _ = _require_bvt_decode_exports()
                 mod_name = getattr(compile_bvt_fn, "__module__", "")
                 qual_name = getattr(compile_bvt_fn, "__qualname__", "")
                 factory_target = (
@@ -2911,13 +2914,7 @@ class PreparedPersistentDecodeLayer:
                         programs, int(self.max_tokens), eff_p8
                     )
             elif self.backend == "bvt":
-                exports = _b12x_bvt_decode_exports()
-                if exports is None:
-                    raise RuntimeError(
-                        "backend='bvt' requires b12x.decode.compile_bvt_decode_layer "
-                        "and b12x.decode.init_bvt_decode_scratch"
-                    )
-                _, compile_bvt_fn, _, _ = exports
+                _, compile_bvt_fn, _, _ = _require_bvt_decode_exports()
                 for dev_sel, bias in phases:
                     runner = compile_bvt_fn(
                         ordinal,

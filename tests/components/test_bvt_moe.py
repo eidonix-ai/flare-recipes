@@ -1490,3 +1490,265 @@ def test_detect_bvt_checkpoint_expected_ranks_multihost_and_bootstrap_is_bvt(
         is_bvt=True,
     )
     assert pools == () and vis_pool is None
+
+
+def test_bvt_remote_source_detection_estimate_and_layer_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-host peer ranks with metadata-only RemoteSource directories validate and stream BVT shards."""
+    from contextlib import nullcontext
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    from ignition.preparation import checkpoint_source as cs
+    import hyperflare_recipes.components.bvt_moe as bvt_moe_mod
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    class _FakeRemoteSource:
+        def __init__(self, snapshot: Path, raw_bytes: dict[str, bytes], streams: int = 4):
+            self.snapshot = snapshot.resolve()
+            self._raw = raw_bytes
+            self.streams = streams
+            self.files: dict[str, dict[str, object]] = {}
+            self.headers: dict[str, bytes] = {}
+            self.read_calls = 0
+            for rel, data in raw_bytes.items():
+                hdr_len = int.from_bytes(data[:8], "little")
+                hdr_end = 8 + hdr_len
+                self.headers[rel] = data[:hdr_end]
+                self.files[rel] = {"path": rel, "bytes": len(data), "header_bytes": hdr_end}
+
+        def name(self, path: Path) -> str:
+            return Path(path).resolve().relative_to(self.snapshot).as_posix()
+
+        def read(self, name: str, offset: int, width: int, rows: int = 1, stride: int = 0) -> bytes:
+            assert rows == 1 and stride == 0
+            self.read_calls += 1
+            return self._raw[name][offset : offset + width]
+
+    prefix = "model.layers.0.mlp.experts"
+    shard_tensors = {
+        f"{prefix}.w1_codes": torch.randint(0, 255, (128,), dtype=torch.uint8),
+        f"{prefix}.w1_expert_offsets": torch.tensor([0, 64, 128], dtype=torch.int64),
+        f"{prefix}.w1_expert_rates": torch.tensor([2, 2], dtype=torch.uint8),
+        f"{prefix}.w1_row_scales": torch.ones((2, 4), dtype=torch.float32),
+        f"{prefix}.w2_codes": torch.randint(0, 255, (64,), dtype=torch.uint8),
+        f"{prefix}.w2_expert_offsets": torch.tensor([0, 32, 64], dtype=torch.int64),
+        f"{prefix}.w2_expert_rates": torch.tensor([2, 2], dtype=torch.uint8),
+        f"{prefix}.w2_row_scales": torch.ones((2, 4), dtype=torch.float16),
+    }
+    tmp_st = tmp_path / "tmp_shard.safetensors"
+    save_file(shard_tensors, str(tmp_st))
+    raw_st = tmp_st.read_bytes()
+    tmp_st.unlink()
+
+    # Build a metadata-only remote snapshot directory with zero .safetensors files on disk.
+    snap = tmp_path / "remote_snap"
+    snap.mkdir()
+    rel0 = "trellismx_bvt4_hyb_n32k64_tp2/layer-000-rank-0.safetensors"
+    rel1 = "trellismx_bvt4_hyb_n32k64_tp2/layer-000-rank-1.safetensors"
+    km = {k.split(".")[-1]: k for k in shard_tensors}
+    (snap / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "bvt",
+                    "codec_contract": "bvt_pair_e4m3_v1",
+                    "format": "bvt_v4_n32k64",
+                    "codebook": "hyb_e4m3",
+                    "tp_degree": 2,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (snap / "bvt_manifest.json").write_text(
+        json.dumps(
+            {
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "format": "bvt_v4_n32k64",
+                "codebook": "hyb_e4m3",
+                "tp_degree": 2,
+                "shards": [
+                    {"layer": 0, "rank": 0, "file": rel0, "key_mapping": km, "meta": {}},
+                    {"layer": 0, "rank": 1, "file": rel1, "key_mapping": km, "meta": {}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Without an active RemoteSource owner, local detection rejects missing files.
+    with pytest.raises(FileNotFoundError, match="missing safetensors file"):
+        detect_bvt_checkpoint(snap, expected_layers=[0], world_size=2, verify_files=True)
+
+    # Incomplete RemoteSource catalog (missing rank 1 shard) fails closed.
+    incomplete_remote = _FakeRemoteSource(snap, {rel0: raw_st}, streams=4)
+    tok_inc = cs._OWNER.set(incomplete_remote)
+    try:
+        with pytest.raises(FileNotFoundError, match="missing safetensors file"):
+            detect_bvt_checkpoint(snap, expected_layers=[0], world_size=2, verify_files=True)
+    finally:
+        cs._OWNER.reset(tok_inc)
+
+    # Complete RemoteSource validates shards, estimates rank bytes, and streams chunks across workers.
+    remote = _FakeRemoteSource(snap, {rel0: raw_st, rel1: raw_st}, streams=4)
+    tok = cs._OWNER.set(remote)
+    try:
+        src = detect_bvt_checkpoint(snap, expected_layers=[0], world_size=2, verify_files=True)
+        assert src is not None
+        assert estimate_bvt_rank_bytes(src, rank=1) == len(raw_st)
+
+        # Force multi-chunk parallel reads over ThreadPoolExecutor using a small BLOCK_BYTES.
+        monkeypatch.setattr(bvt_moe_mod, "BLOCK_BYTES", 32)
+        released_paths: list[tuple[Path, ...]] = []
+        monkeypatch.setattr(bvt_moe_mod, "release_page_cache", lambda paths: released_paths.append(tuple(paths)))
+        monkeypatch.setattr(packer_mod, "layer_transient_scope", nullcontext)
+
+        captured_tensors: dict[str, torch.Tensor] = {}
+
+        class _FakeRuntime:
+            persistent_tensors = ()
+
+            def __init__(self, tensors, meta, **_kw):
+                captured_tensors.update(tensors)
+                self.meta = meta
+
+        class _FakePrepared:
+            def __init__(self, runtime):
+                self.runtime = runtime
+                self._impl = SimpleNamespace(representation=None)
+
+        fake_bvt_rt_mod = ModuleType("b12x.moe._shared.p8.bvt.runtime")
+        fake_bvt_rt_mod.BvtNativeTPMoE = _FakeRuntime
+        fake_tmx_p8_mod = ModuleType("b12x.moe.fused_moe.trellismx_p8")
+        fake_tmx_p8_mod.prepare_trellismx_bvt32_experts = lambda rt, _meta, **_kw: _FakePrepared(rt)
+        monkeypatch.setitem(sys.modules, "b12x.moe._shared.p8.bvt.runtime", fake_bvt_rt_mod)
+        monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_tmx_p8_mod)
+
+        prepared = bvt_moe_mod.load_bvt_pair8k_layer(
+            src,
+            layer=0,
+            tp_rank=1,
+            world_size=2,
+            device=torch.device("cpu"),
+            num_experts=2,
+            top_k=1,
+            hidden_size=8,
+            local_intermediate_size=4,
+            global_intermediate_size=8,
+        )
+        assert prepared is not None
+        assert remote.read_calls > len(km)
+        assert released_paths == []
+        assert torch.equal(captured_tensors["w1_codes"], shard_tensors[f"{prefix}.w1_codes"])
+        assert torch.equal(captured_tensors["w2_codes"], shard_tensors[f"{prefix}.w2_codes"])
+        assert captured_tensors["w1_row_scales"].dtype == torch.float16
+        assert torch.equal(captured_tensors["w1_row_scales"], shard_tensors[f"{prefix}.w1_row_scales"].to(torch.float16))
+
+        # Single-stream fallback and missing-tensor fail-closed checks.
+        remote.streams = 1
+        entry = src.require_shard(0, 1, verify_file=True)
+        single_got = {
+            raw_k: t.clone()
+            for raw_k, _, t in bvt_moe_mod._iter_shard_tensors(
+                src.root_dir, src.root_dir / entry.file, entry.key_mapping
+            )
+        }
+        assert torch.equal(single_got["w1_codes"], shard_tensors[f"{prefix}.w1_codes"])
+        with pytest.raises(KeyError, match="missing tensor"):
+            list(
+                bvt_moe_mod._iter_shard_tensors(
+                    src.root_dir, src.root_dir / entry.file, {"w1_codes": "nonexistent.tensor"}
+                )
+            )
+    finally:
+        cs._OWNER.reset(tok)
+
+
+def test_estimate_bvt_rank_bytes_dedups_shared_file_and_geometry_cross_check(
+    tmp_path: Path,
+) -> None:
+    """Fallback rank byte estimation deduplicates shared shard files; loader validates manifest geometry."""
+    import torch
+
+    import hyperflare_recipes.components.bvt_moe as bvt_moe_mod
+
+    root = tmp_path / "shared_file_ckpt"
+    root.mkdir()
+    shared_name = "all_layers_r0.safetensors"
+    payload = b"x" * 4096
+    (root / shared_name).write_bytes(payload)
+    km = {k: f"t.{k}" for k in bvt_moe_mod._REQUIRED_SHARD_TENSORS}
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "bvt",
+                    "codec_contract": "bvt_pair_e4m3_v1",
+                    "tp_degree": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "bvt_manifest.json").write_text(
+        json.dumps(
+            {
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "tp_degree": 1,
+                "shards": [
+                    {
+                        "layer": 0,
+                        "rank": 0,
+                        "file": shared_name,
+                        "key_mapping": km,
+                        "meta": {"num_experts": 16, "hidden_in": 64},
+                    },
+                    {
+                        "layer": 1,
+                        "rank": 0,
+                        "file": shared_name,
+                        "key_mapping": km,
+                        "meta": {"num_experts": 16, "hidden_in": 64},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    src = detect_bvt_checkpoint(root, expected_layers=(0, 1), world_size=1)
+    assert src is not None
+    # Two layers referencing the same safetensors file without byte_ledger must count its size once.
+    assert estimate_bvt_rank_bytes(src, rank=0) == len(payload)
+
+    # Mismatched num_experts or hidden_in fails closed before opening shard tensors.
+    with pytest.raises(ValueError, match="declares num_experts=16, expected 8"):
+        bvt_moe_mod.load_bvt_pair8k_layer(
+            src,
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            num_experts=8,
+            top_k=1,
+            hidden_size=64,
+            local_intermediate_size=32,
+            global_intermediate_size=32,
+        )
+    with pytest.raises(ValueError, match="declares hidden_in=64, expected 128"):
+        bvt_moe_mod.load_bvt_pair8k_layer(
+            src,
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            num_experts=16,
+            top_k=1,
+            hidden_size=128,
+            local_intermediate_size=32,
+            global_intermediate_size=32,
+        )
