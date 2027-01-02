@@ -2079,6 +2079,7 @@ def load_bvt_pair8k_layer(
                 persist_attrs.append(extra_lut_attr)
         persisted_by_id: dict[int, torch.Tensor] = {}
         kept_transient_refs: list[torch.Tensor] = []
+        old_t: Any = None
         for attr in persist_attrs:
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
@@ -2107,6 +2108,7 @@ def load_bvt_pair8k_layer(
                             int(pt.untyped_storage().data_ptr())
                         )
                 setattr(runtime, attr, pt)
+        old_t = None
 
         prepared = prepare_trellismx_bvt32_experts(
             runtime,
@@ -2123,6 +2125,7 @@ def load_bvt_pair8k_layer(
         persisted_by_id.clear()
         staged_persistent_refs.clear()
         staged_tensors.clear()
+        del old_t, kept_transient_refs, persisted_by_id, staged_persistent_refs, staged_tensors
         gc.collect()
 
     if not is_remote_shard:
