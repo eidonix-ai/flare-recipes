@@ -983,7 +983,10 @@ class ConcurrentChunkedAllReduce:
         return PendingAllReduce(send, output, join_deps)
 
     def finish(self, pending, dependency):
-        for stream_handle in self._stream_handles:
+        stream_handles = getattr(self, "_stream_handles", None)
+        if not stream_handles:
+            stream_handles = (self.stream_handle,)
+        for stream_handle in stream_handles:
             _join_all_reduce(pending.source, pending.output, pending.dependencies, dependency, stream_handle)
         return pending.output
 
