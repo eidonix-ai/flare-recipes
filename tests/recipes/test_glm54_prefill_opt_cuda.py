@@ -322,3 +322,28 @@ def test_concurrent_all_reduce_high_priority_stream_and_fused_add_rms_fallback_c
     got_res, got_norm = cr.finish_add_rms_norm(pending, src, fallback_fn=fused_add_rms_norm)
     assert torch.equal(got_res, ref_res)
     assert torch.equal(got_norm, ref_norm)
+
+
+def test_join_all_reduce_add_rms_norm_preserves_residual_and_weight_lifetimes() -> None:
+    """Verify fused PendingAllReduceAddRmsNorm and join op keep residual and weight live."""
+    from hyperflare_recipes.components.collectives import PendingAllReduceAddRmsNorm
+
+    arg_names = [
+        arg.name for arg in torch.ops.flare.join_all_reduce_add_rms_norm.default._schema.arguments
+    ]
+    assert "residual" in arg_names
+    assert "weight" in arg_names
+    src = torch.zeros((4, 8), dtype=torch.bfloat16)
+    res = torch.zeros_like(src)
+    w = torch.ones((8,), dtype=torch.bfloat16)
+    pending = PendingAllReduceAddRmsNorm(
+        source=src,
+        res_out=torch.empty_like(src),
+        norm_out=torch.empty_like(src),
+        dependencies=[],
+        fused=True,
+        residual=res,
+        weight=w,
+    )
+    assert pending.residual is res
+    assert pending.weight is w

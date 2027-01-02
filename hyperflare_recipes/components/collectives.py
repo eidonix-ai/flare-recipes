@@ -48,17 +48,22 @@ def _high_priority_auxiliary_stream(workspace):
     try:
         from cuda.bindings import driver as cuda
 
+        aux = workspace.auxiliary_stream
         with torch.cuda.device(dev):
             torch.cuda.current_stream(dev)
             pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
             if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
+                cur_status, cur_prio = cuda.cuStreamGetPriority(cuda.CUstream(int(aux.cuda_stream)))
+                if cur_status == cuda.CUresult.CUDA_SUCCESS and cur_prio <= greatest:
+                    _HIGH_PRIORITY_AUX_STREAMS[workspace] = aux
+                    return aux
                 status, handle = cuda.cuStreamCreateWithPriority(
                     cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
                 )
             else:
-                return workspace.auxiliary_stream
+                return aux
             if status != cuda.CUresult.CUDA_SUCCESS:
-                return workspace.auxiliary_stream
+                return aux
             stream = torch.cuda.ExternalStream(int(handle), device=dev)
         weakref.finalize(stream, cuda.cuStreamDestroy, handle).atexit = False
         _HIGH_PRIORITY_AUX_STREAMS[workspace] = stream
@@ -690,12 +695,17 @@ def _fake_start_all_reduce_add_rms_norm(
 )
 def _join_all_reduce_add_rms_norm(
     source: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
     res_out: torch.Tensor,
     norm_out: torch.Tensor,
     dependencies: list[torch.Tensor],
     dependency: torch.Tensor,
     stream: int,
 ) -> None:
+    # Keep source, residual, and weight live across the overlapped auxiliary-stream
+    # DMA ring so TorchInductor cannot recycle them before the join completes.
+    del residual, weight, res_out, norm_out, dependencies, dependency
     torch.cuda.current_stream(source.device).wait_stream(
         torch.cuda.ExternalStream(stream, device=source.device)
     )
@@ -703,7 +713,7 @@ def _join_all_reduce_add_rms_norm(
 
 @_join_all_reduce_add_rms_norm.register_fake
 def _fake_join_all_reduce_add_rms_norm(
-    source, res_out, norm_out, dependencies, dependency, stream
+    source, residual, weight, res_out, norm_out, dependencies, dependency, stream
 ):
     pass
 
@@ -823,6 +833,8 @@ class ConcurrentAllReduce:
                 norm_out=norm_out,
                 dependencies=deps,
                 fused=True,
+                residual=residual,
+                weight=weight,
             )
         pending = self.start(
             source,
@@ -844,9 +856,15 @@ class ConcurrentAllReduce:
 
     def finish_add_rms_norm(self, pending, dependency, *, fallback_fn=None):
         if pending.fused:
-            assert pending.norm_out is not None
+            assert (
+                pending.norm_out is not None
+                and pending.residual is not None
+                and pending.weight is not None
+            )
             _join_all_reduce_add_rms_norm(
                 pending.source,
+                pending.residual,
+                pending.weight,
                 pending.res_out,
                 pending.norm_out,
                 pending.dependencies,
