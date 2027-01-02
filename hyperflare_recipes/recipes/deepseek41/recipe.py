@@ -949,11 +949,18 @@ class DeepSeek41Parameters(RecipeParameters):
         )
         if entries is None:
             return entries
-        bvt_tp = _bvt_tp_degree(context.checkpoint)
+        checkpoint = getattr(context, "checkpoint", None)
+        bvt_tp = _bvt_tp_degree(checkpoint)
+        bvt_worlds = getattr(checkpoint, "bvt_supported_world_sizes", None)
+        allowed_bvt = (
+            bvt_worlds
+            if bvt_worlds is not None
+            else ((int(bvt_tp),) if bvt_tp is not None else ())
+        )
         drop_non_matching_bvt_resident = bool(
             bvt_tp is not None
             and context.world_size is not None
-            and int(context.world_size) != int(bvt_tp)
+            and int(context.world_size) not in allowed_bvt
         )
         strip_tp1_dcp = bool(self.dcp_enabled and context.world_size == 1)
         if (
