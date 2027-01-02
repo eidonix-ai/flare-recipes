@@ -933,7 +933,7 @@ class DeepSeek41Parameters(RecipeParameters):
         )
         if entries is None:
             return entries
-        bvt_tp = _bvt_tp_degree(context.checkpoint)
+        bvt_tp = _bvt_tp_degree(getattr(context, "checkpoint", None))
         drop_non_matching_bvt_resident = bool(
             bvt_tp is not None
             and context.world_size is not None
