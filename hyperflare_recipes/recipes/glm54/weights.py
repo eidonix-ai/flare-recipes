@@ -654,6 +654,7 @@ class Glm54WeightLoader(DirectWeightLoader):
         kv_b_kept_mxfp8 = False
         if self.linear_format(kv_b_prefix) == "mxfp8":
             from b12x import gemm as _b12x_gemm
+            from hyperflare_recipes.components.linear import _BMM_ROWS
 
             bmm_spec = {
                 "a_dtype": "bfloat16",
@@ -663,22 +664,26 @@ class Glm54WeightLoader(DirectWeightLoader):
                 "sf_vec_size": 32,
                 "device": self.device,
             }
-            if _b12x_gemm.can_implement_bmm(
-                batch=local_heads,
-                max_m=1,
-                k=text.qk_nope_head_dim,
-                n=text.kv_lora_rank,
-                b_major="n",
-                sf_axis="n",
-                **bmm_spec,
-            ) and _b12x_gemm.can_implement_bmm(
-                batch=local_heads,
-                max_m=1,
-                k=text.kv_lora_rank,
-                n=text.v_head_dim,
-                b_major="k",
-                sf_axis="k",
-                **bmm_spec,
+            if all(
+                _b12x_gemm.can_implement_bmm(
+                    batch=local_heads,
+                    max_m=probe_m,
+                    k=text.qk_nope_head_dim,
+                    n=text.kv_lora_rank,
+                    b_major="n",
+                    sf_axis="n",
+                    **bmm_spec,
+                )
+                and _b12x_gemm.can_implement_bmm(
+                    batch=local_heads,
+                    max_m=probe_m,
+                    k=text.kv_lora_rank,
+                    n=text.v_head_dim,
+                    b_major="k",
+                    sf_axis="k",
+                    **bmm_spec,
+                )
+                for probe_m in (1, _BMM_ROWS)
             ):
                 result["kv_b_proj"] = self.load_linear_group(
                     (kv_b_prefix,),

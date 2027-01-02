@@ -1251,6 +1251,7 @@ class PreparedGlm54Stack:
 
         self.layers: list[PreparedGlm54DecoderLayer] = []
         self.cycle1_layers: list[PreparedGlm54DecoderLayer] = []
+        moe_reserve_sms = _collective_reserve_sms(runtime) if self.pipelined_prefill else 0
 
         for index, (module, layer_weights, layer_state) in enumerate(
             zip(language.layers, weights.layers, state.layers, strict=True)
@@ -1276,6 +1277,7 @@ class PreparedGlm54Stack:
                 position_axes=position_axes,
                 inv_freq=self.inv_freq,
                 num_valid_tokens=layer_indexed_meta.num_tokens,
+                reserve_sms=moe_reserve_sms,
                 steering=layer_steering,
                 dcp=dcp,
                 pipelined=self.pipelined_prefill,
@@ -1568,7 +1570,7 @@ class PreparedGlm54Stack:
                         cycle0_current_latents[offset],
                         indexed.positions,
                         layer_linear_latent,
-                        [layer_linear_latent],
+                        [],
                     )
             hidden, _, _ = cycle1_layer(
                 hidden,
@@ -1710,7 +1712,7 @@ class PreparedGlm54Stack:
                         restore_cycle0_latents[c1_offset],
                         indexed.positions,
                         lin_lat,
-                        [lin_lat],
+                        [],
                     )
                 if (
                     c1_offset is None
@@ -2332,7 +2334,7 @@ class PreparedGlm54Stack:
                                 cycle0_current_latents[offset],
                                 indexed.positions,
                                 lin_lat,
-                                [lin_lat],
+                                [],
                             )
                     hidden, _, _ = cycle1_layer(
                         hidden,

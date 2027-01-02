@@ -37,11 +37,10 @@ from .state import MLAState
 from .weights import LayerWeights, MoEWeights
 
 DEFAULT_DENSE_INTERMEDIATE_SIZE = 12288
-_ADD_RMS_NORM_BLOCK = 8192
 _ADD_RMS_NORM_WARPS = 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("n",))
 def _fused_add_rms_norm_kernel(
     residual_ptr,
     delta_ptr,
@@ -83,7 +82,22 @@ def _glm54_add_rms_norm_op(
     norm_out: torch.Tensor,
     eps: float,
 ) -> None:
+    if (
+        residual.ndim != 2
+        or delta.shape != residual.shape
+        or res_out.shape != residual.shape
+        or norm_out.shape != residual.shape
+    ):
+        raise ValueError(
+            "glm54_add_rms_norm requires matching 2D tensors, got "
+            f"residual={tuple(residual.shape)}, delta={tuple(delta.shape)}, "
+            f"res_out={tuple(res_out.shape)}, norm_out={tuple(norm_out.shape)}"
+        )
     rows, n = int(residual.shape[0]), int(residual.shape[1])
+    if weight.ndim != 1 or int(weight.numel()) != n:
+        raise ValueError(
+            f"glm54_add_rms_norm requires a 1D weight of length {n}, got {tuple(weight.shape)}"
+        )
     if rows == 0:
         return
     if not residual.is_cuda:
@@ -161,6 +175,10 @@ def _projection_plans(proj) -> list[Plan]:
         plans.extend(p for p in proj.plans if isinstance(p, Plan))
     elif isinstance(getattr(proj, "plan", None), Plan):
         plans.append(proj.plan)
+    for attr in ("quantizer_plan", "act_plan"):
+        extra = getattr(proj, attr, None)
+        if isinstance(extra, Plan):
+            plans.append(extra)
     return plans
 
 
@@ -181,7 +199,7 @@ def collect_attention_plans(attn: PreparedGlm54MLA) -> tuple[Plan, ...]:
         plans.append(sparse.plan)
     indexer = getattr(attn, "indexer", None)
     if indexer is not None:
-        for attr in ("query_projection", "key_projection", "weights_projection"):
+        for attr in ("query_projection", "key_projection", "weight_projection"):
             plans.extend(_projection_plans(getattr(indexer, attr, None)))
         for attr in ("key_plan", "query_plan"):
             p = getattr(indexer, attr, None)
@@ -592,29 +610,36 @@ class PreparedGlm54DecoderLayer:
             )
             attn_plans = collect_attention_plans(self.attention)
             mlp_plans = collect_mlp_plans(self.mlp)
+            # GLM-5.4 prefill schedules no other consumer on workspace.auxiliary_stream, so
+            # routing DMA reductions onto the high-priority side stream preserves ordering while
+            # letting compressed-ring codec CTAs preempt multi-wave compute GEMMs.
             self.cr_attn_0 = ConcurrentAllReduce(
                 att_reduce_0,
                 workspace=workspace,
                 session=session,
                 parallel_plans=attn_plans,
+                high_priority_stream=True,
             )
             self.cr_attn_1 = ConcurrentAllReduce(
                 att_reduce_1,
                 workspace=workspace,
                 session=session,
                 parallel_plans=mlp_plans,
+                high_priority_stream=True,
             )
             self.cr_mlp_0 = ConcurrentAllReduce(
                 mlp_reduce_0,
                 workspace=workspace,
                 session=session,
                 parallel_plans=mlp_plans,
+                high_priority_stream=True,
             )
             self.cr_mlp_1 = ConcurrentAllReduce(
                 mlp_reduce_1,
                 workspace=workspace,
                 session=session,
                 parallel_plans=attn_plans,
+                high_priority_stream=True,
             )
 
     def prepare_cycle1(

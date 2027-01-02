@@ -33,43 +33,37 @@ _HANDLES = itertools.count()
 _ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _PRIME_LIVE_ROWS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_HIGH_PRIORITY_AUX_STREAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def _high_priority_auxiliary_stream(workspace):
-    """Return a non-pooled highest-priority overlap stream scoped to ``workspace``."""
-    cached = _HIGH_PRIORITY_AUX_STREAMS.get(workspace)
-    if cached is not None:
-        return cached
-    device = getattr(workspace, "tensor", None)
-    dev = device.device if isinstance(device, torch.Tensor) else torch.device("cuda")
-    if dev.type != "cuda":
+def _workspace_device(workspace) -> torch.device | None:
+    """Resolve the device of ``workspace`` without assuming a default CUDA context."""
+    device = getattr(workspace, "device", None)
+    if device is not None:
+        return torch.device(device)
+    tensor = getattr(workspace, "tensor", None)
+    if isinstance(tensor, torch.Tensor):
+        return tensor.device
+    aux = getattr(workspace, "auxiliary_stream", None)
+    aux_device = getattr(aux, "device", None)
+    if aux_device is not None:
+        return torch.device(aux_device)
+    return None
+
+
+def _select_overlap_stream(workspace, runtime, *, high_priority_stream: bool):
+    """Select the auxiliary stream for a concurrent collective on ``workspace``."""
+    if not high_priority_stream or not _dma(runtime):
         return workspace.auxiliary_stream
-    try:
-        from cuda.bindings import driver as cuda
-
-        aux = workspace.auxiliary_stream
-        with torch.cuda.device(dev):
-            torch.cuda.current_stream(dev)
-            pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
-            if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
-                cur_status, cur_prio = cuda.cuStreamGetPriority(cuda.CUstream(int(aux.cuda_stream)))
-                if cur_status == cuda.CUresult.CUDA_SUCCESS and cur_prio <= greatest:
-                    _HIGH_PRIORITY_AUX_STREAMS[workspace] = aux
-                    return aux
-                status, handle = cuda.cuStreamCreateWithPriority(
-                    cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
-                )
-            else:
-                return aux
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                return aux
-            stream = torch.cuda.ExternalStream(int(handle), device=dev)
-        weakref.finalize(stream, cuda.cuStreamDestroy, handle).atexit = False
-        _HIGH_PRIORITY_AUX_STREAMS[workspace] = stream
-        return stream
-    except (ImportError, RuntimeError, AttributeError):
+    dev = _workspace_device(workspace)
+    if dev is None or dev.type != "cuda":
         return workspace.auxiliary_stream
+    if dev.index is None:
+        if not torch.cuda.is_available():
+            return workspace.auxiliary_stream
+        dev = torch.device("cuda", torch.cuda.current_device())
+    from hyperflare_recipes.components.side_streams import side_stream
+
+    return side_stream(dev, "dma_all_reduce", high_priority=True)
 
 
 def _can_weakref_key(obj) -> bool:
@@ -336,13 +330,16 @@ def create_dma_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(
+    kwargs = dict(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
-        use_memop_sync=bool(use_memop_sync),
     )
+    target = DmaAllReduce.__init__ if isinstance(DmaAllReduce, type) else DmaAllReduce
+    if use_memop_sync and _accepts_keyword(target, "use_memop_sync"):
+        kwargs["use_memop_sync"] = True
+    return DmaAllReduce(**kwargs)
 
 
 def create_prefill_dma_all_reduce_runtime(
@@ -424,8 +421,19 @@ def _collective_reserve_sms(runtime) -> int:
         return min(blocks, 32)
     from b12x.comm import pcie
 
-    if isinstance(runtime, pcie.DmaAllReduce) and getattr(runtime, "_use_memop_sync", False):
-        return 0
+    if isinstance(runtime, pcie.DmaAllReduce):
+        reserve_sms = getattr(runtime, "reserve_sms", None)
+        if callable(reserve_sms):
+            reserve_sms = reserve_sms()
+        if not isinstance(reserve_sms, bool) and isinstance(reserve_sms, int) and reserve_sms >= 0:
+            return reserve_sms
+        uses_memop = getattr(runtime, "uses_memop_sync", None)
+        if callable(uses_memop):
+            uses_memop = uses_memop()
+        if uses_memop is None:
+            uses_memop = getattr(runtime, "_use_memop_sync", False)
+        if uses_memop:
+            return 0
     return 2
 
 
@@ -741,7 +749,16 @@ class PendingAllReduceAddRmsNorm:
 class ConcurrentAllReduce:
     """Overlap a prepared PCIe all-reduce with local compute on an auxiliary stream."""
 
-    def __init__(self, reduce, *, workspace, session, parallel_plans, send_buffer=None):
+    def __init__(
+        self,
+        reduce,
+        *,
+        workspace,
+        session,
+        parallel_plans,
+        send_buffer=None,
+        high_priority_stream: bool = False,
+    ):
         from ignition.preparation.scratch import ScratchArena
 
         plans = tuple(parallel_plans)
@@ -752,12 +769,8 @@ class ConcurrentAllReduce:
         self.reduce = reduce
         self.reduce.concurrent_input = send_buffer
         self.supports_fused_add_rms_norm = bool(getattr(reduce, "fused_add_rms_norm", False))
-        # High-priority overlap stream lets compressed DMA codec CTAs preempt
-        # concurrent multi-wave compute GEMMs instead of stalling the ring.
-        self.stream = (
-            _high_priority_auxiliary_stream(workspace)
-            if _dma(reduce.runtime)
-            else workspace.auxiliary_stream
+        self.stream = _select_overlap_stream(
+            workspace, reduce.runtime, high_priority_stream=bool(high_priority_stream)
         )
         self.stream_handle = self.stream.cuda_stream
         required_sms = _collective_reserve_sms(reduce.runtime)
@@ -896,7 +909,17 @@ class ConcurrentAllReduce:
 class ConcurrentChunkedAllReduce:
     """Overlap a contiguous range of PCIe all-reduce chunks with local compute on an auxiliary stream."""
 
-    def __init__(self, parts, bounds, *, workspace, session, parallel_plans, send_buffer=None):
+    def __init__(
+        self,
+        parts,
+        bounds,
+        *,
+        workspace,
+        session,
+        parallel_plans,
+        send_buffer=None,
+        high_priority_stream: bool = False,
+    ):
         if not parts or len(parts) != len(bounds):
             raise ValueError("concurrent chunked all-reduce requires matching non-empty parts and bounds")
         if any(begin >= end for begin, end in bounds) or any(
@@ -908,6 +931,7 @@ class ConcurrentChunkedAllReduce:
         self.rows = self.bounds[-1][1]
         if send_buffer is not None and send_buffer.shape[0] < self.rows:
             raise ValueError("send_buffer must cover all rows of the chunked reduction")
+        part_kwargs = {"high_priority_stream": True} if high_priority_stream else {}
         self.parts = tuple(
             ConcurrentAllReduce(
                 part,
@@ -915,12 +939,14 @@ class ConcurrentChunkedAllReduce:
                 session=session,
                 parallel_plans=parallel_plans,
                 send_buffer=None if send_buffer is None else send_buffer[lo:hi],
+                **part_kwargs,
             )
             for part, (lo, hi) in zip(parts, self.bounds, strict=True)
         )
         self.has_send_buffer = send_buffer is not None
-        self.stream = workspace.auxiliary_stream
-        self.stream_handle = self.stream.cuda_stream
+        self.stream_handle = self.parts[0].stream_handle
+        self.stream = getattr(self.parts[0], "stream", workspace.auxiliary_stream)
+        self._stream_handles = tuple(dict.fromkeys(part.stream_handle for part in self.parts))
         self.output_layout = None
 
     def validate_scratch(self):
@@ -957,7 +983,8 @@ class ConcurrentChunkedAllReduce:
         return PendingAllReduce(send, output, join_deps)
 
     def finish(self, pending, dependency):
-        _join_all_reduce(pending.source, pending.output, pending.dependencies, dependency, self.stream_handle)
+        for stream_handle in self._stream_handles:
+            _join_all_reduce(pending.source, pending.output, pending.dependencies, dependency, stream_handle)
         return pending.output
 
 
@@ -1030,9 +1057,17 @@ class PreparedAllReduce:
                                     owners=(runtime,))
         elif isinstance(runtime, pcie.DmaAllReduce):
             # Copy-engine ring for prefill-sized activations.
+            fused_fn = getattr(runtime, "all_reduce_fused_add_rms_norm", None)
+            supports_fn = getattr(runtime, "supports_fused_add_rms_norm", None)
             self.fused_add_rms_norm = bool(
-                hasattr(runtime, "supports_fused_add_rms_norm")
-                and runtime.supports_fused_add_rms_norm(source)
+                callable(supports_fn)
+                and callable(fused_fn)
+                and _accepts_keyword(fused_fn, "eps")
+                and _accepts_keyword(fused_fn, "plan")
+                and _accepts_keyword(fused_fn, "res_out")
+                and _accepts_keyword(fused_fn, "norm_out")
+                and _accepts_keyword(fused_fn, "round_before_weight")
+                and supports_fn(source)
             )
             self.plan = pcie.plan(
                 pcie.dma_query_from_metadata(runtime, shape=tuple(source.shape), dtype=source.dtype),
