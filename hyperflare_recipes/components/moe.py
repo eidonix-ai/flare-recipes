@@ -82,7 +82,7 @@ def _b12x_moe_op_supports_preinit(op) -> bool:
 
 
 def _is_trellismx_p8_experts(experts) -> bool:
-    """Return True when ``experts`` is a resident TrellisMX P8 bundle."""
+    """Return True when ``experts`` is a resident TrellisMX P8 or BVT33 bundle."""
     if experts is None:
         return False
     if bool(getattr(experts, "_is_trellis_p8", False)) or getattr(experts, "_trellismx_p8_runtime", None) is not None:
@@ -92,6 +92,25 @@ def _is_trellismx_p8_experts(experts) -> bool:
     except ImportError:
         return False
     return trellismx_p8_attachment(experts) is not None
+
+
+def _is_bvt33_external_experts(experts) -> bool:
+    """Return True when ``experts`` wraps a live external-stream-pool BVT33 runtime."""
+    if experts is None:
+        return False
+    try:
+        from b12x.moe.fused_moe.trellismx_p8 import bvt33_attachment
+    except ImportError:
+        return False
+    entry = bvt33_attachment(experts)
+    if entry is None:
+        return False
+    try:
+        live = entry.require_live()
+    except Exception:
+        return False
+    rt = getattr(live, "runtime", None)
+    return bool(getattr(rt, "is_bvt33_pair8k", False) and getattr(rt, "external_stream_pool", False))
 
 
 def _b12x_p8_supports_skip_zero_scatter() -> bool:
@@ -577,12 +596,13 @@ class PreparedRoutedExperts:
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
+                OffloadedBvt33Layer,
                 OffloadedLayerScales,
                 OffloadedTrellisLayer,
                 PreparedTieredRoutedExperts,
             )
 
-            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer, OffloadedBvt33Layer)):
                 return PreparedTieredRoutedExperts.from_offloaded_scales(
                     source, experts, *args, **kwargs,
                 )
@@ -955,7 +975,10 @@ class PreparedRoutedExperts:
             caps = getattr(scratch_plan, "caps", None)
             if getattr(self, "_is_trellismx_p8", False):
                 if (
-                    getattr(self, "_capacity_skip_zero_scatter", False)
+                    (
+                        getattr(self, "_capacity_skip_zero_scatter", False)
+                        or _is_bvt33_external_experts(self.experts)
+                    )
                     and not self.grouped_output
                     and _p8_state_supports_skip_zero_scatter(variant, state)
                 ):
